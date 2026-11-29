@@ -1,4 +1,4 @@
-# OpenStick Portal — Debian 13 Gateway Manager and HTTPS WebUI
+# OpenStick Portal - Debian 13 Gateway Manager and HTTPS WebUI
 Web Dashboard and Bash script for managing your OpenStick networking configurations easily. Currently manages the following 3 modes of connections:
 
 - USB → Wi-Fi → Tor → Internet
