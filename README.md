@@ -11,7 +11,7 @@ MAIN COMMAND
 ------------
 Install this script as /usr/local/sbin/portal (the installer does this):
 
-  sudo bash ./portal install
+  `sudo bash ./portal install`
 
 The install command is now unified: it installs/configures Tor, Pi-hole,
 iptables-nft/nftables support, ZRAM configuration when available, and the
