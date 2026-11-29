@@ -1,0 +1,1174 @@
+#!/usr/bin/env bash
+# Author: Anima1111
+# UZ801 Pi-hole + Tor gateway manager
+# Debian 13 / NetworkManager / nftables
+# Modes: usb-wifi, usb-lte, wifi-lte, off
+
+set -Eeuo pipefail
+
+APP="portal"
+APP_DIR="/etc/portal"
+STATE_FILE="$APP_DIR/mode"
+BACKUP_DIR="/var/backups/portal"
+RULE_FILE="$APP_DIR/firewall.nft"
+NFT="/usr/sbin/nft"
+IPT="/usr/sbin/iptables"
+NAT_CHAIN="PORTAL_TOR"
+INSTALLER_COPY="/usr/local/sbin/portal"
+TORRC="/etc/tor/torrc"
+PIHOLE_PORT=5335
+TOR_DNS_PORT=5353
+TOR_TRANS_PORT=9040
+WEBUI_PORT=8443
+WEBUI_DIR="/usr/local/lib/portal-webui"
+WEBUI_SERVICE="portal-webui.service"
+WIFI_PROFILE="Wi-Fi connection 1"
+HOTSPOT_PROFILE="hotspot"
+LTE_PROFILE="lte"
+USB_PROFILE="usb"
+
+say()  { printf '\n[%s] %s\n' "$APP" "$*"; }
+warn() { printf '\n[%s WARNING] %s\n' "$APP" "$*" >&2; }
+die()  { printf '\n[%s ERROR] %s\n' "$APP" "$*" >&2; exit 1; }
+
+need_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || die "Run with sudo: sudo $0 <command>"; }
+
+profile_exists() { nmcli -t -f NAME connection show 2>/dev/null | grep -Fxq -- "$1"; }
+
+backup_file() {
+    local src="$1" rel dst
+    [[ -e "$src" ]] || return 0
+    rel="${src#/}"
+    dst="$BACKUP_DIR/$rel"
+    [[ -e "$dst" ]] && return 0
+    mkdir -p "$(dirname "$dst")"
+    cp -a "$src" "$dst"
+}
+
+save_original_autoconnect() {
+    local file="$APP_DIR/original-autoconnect.tsv" profile value
+    [[ -e "$file" ]] && return 0
+    : > "$file"
+    for profile in "$WIFI_PROFILE" "$HOTSPOT_PROFILE" "$LTE_PROFILE" "$USB_PROFILE"; do
+        if profile_exists "$profile"; then
+            value="$(nmcli -g connection.autoconnect connection show "$profile" 2>/dev/null | head -n1 || true)"
+            printf '%s\t%s\n' "$profile" "${value:-yes}" >> "$file"
+        fi
+    done
+}
+
+set_autoconnect() {
+    local profile="$1" value="$2"
+    if profile_exists "$profile"; then
+        nmcli connection modify "$profile" connection.autoconnect "$value"
+    else
+        warn "NetworkManager profile '$profile' does not exist; skipping autoconnect setting."
+    fi
+}
+
+restore_autoconnect() {
+    local profile value
+    local file="$APP_DIR/original-autoconnect.tsv"
+    [[ -f "$file" ]] || { warn "No saved NetworkManager autoconnect settings found."; return 0; }
+    while IFS=$'\t' read -r profile value; do
+        [[ -n "$profile" && -n "$value" ]] || continue
+        if profile_exists "$profile"; then
+            nmcli connection modify "$profile" connection.autoconnect "$value"
+            say "Restored autoconnect=$value for '$profile'."
+        fi
+    done < "$file"
+}
+
+write_tor_config() {
+    mkdir -p /etc/tor
+    backup_file "$TORRC"
+    touch "$TORRC"
+    local tmp
+    tmp="$(mktemp)"
+    # Remove a previous UZ801 block, then disable conflicting active listener directives.
+    awk '
+      /^# BEGIN UZ801 TOR GATEWAY$/ {skip=1; next}
+      /^# END UZ801 TOR GATEWAY$/ {skip=0; next}
+      !skip {print}
+    ' "$TORRC" > "$tmp"
+    sed -i -E '/^[[:space:]]*(SocksPort|DNSPort|TransPort|AutomapHostsOnResolve|VirtualAddrNetworkIPv4|ClientOnly)[[:space:]]/ s/^/# disabled by Portal gateway: /' "$tmp"
+    cat >> "$tmp" <<EOF
+
+# BEGIN UZ801 TOR GATEWAY
+ClientOnly 1
+SocksPort 127.0.0.1:9050
+DNSPort 127.0.0.1:${TOR_DNS_PORT}
+TransPort 0.0.0.0:${TOR_TRANS_PORT}
+VirtualAddrNetworkIPv4 10.192.0.0/10
+AutomapHostsOnResolve 1
+# END UZ801 TOR GATEWAY
+EOF
+    install -m 0644 "$tmp" "$TORRC"
+    rm -f "$tmp"
+    tor --verify-config -f "$TORRC" >/dev/null || die "Tor configuration validation failed. Original file backed up under $BACKUP_DIR."
+}
+
+write_pihole_config() {
+    command -v pihole-FTL >/dev/null 2>&1 || die "Pi-hole FTL is not installed. Run '$INSTALLER_COPY install' first."
+    # Pi-hole v6 supports these settings through its FTL configuration CLI.
+    pihole-FTL --config dns.port "$PIHOLE_PORT"
+    pihole-FTL --config dns.upstreams "[ \"127.0.0.1#${TOR_DNS_PORT}\" ]"
+    pihole-FTL --config dns.listeningMode 'ALL'
+    pihole-FTL --config dns.queryLogging true
+}
+
+client_interfaces_for_mode() {
+    case "$1" in
+        usb-wifi|usb-lte) printf '%s\n' usb0 ;;
+        wifi-lte)         printf '%s\n' usb0 wlan0 ;;
+        off)
+            if [[ -s "$APP_DIR/client-ifaces.list" ]]; then
+                cat "$APP_DIR/client-ifaces.list"
+            else
+                printf '%s\n' usb0
+            fi
+            ;;
+        *) die "Unknown mode '$1'." ;;
+    esac
+}
+
+write_firewall_file() {
+    local mode="$1" iface_list nft_set
+    iface_list="$(client_interfaces_for_mode "$mode")"
+    nft_set="$(printf '%s\n' "$iface_list" | awk 'NF { if (n++) printf ", "; printf "\"%s\"", $0 }')"
+
+    : > "$RULE_FILE"
+    if "$NFT" list table inet portal_tor >/dev/null 2>&1; then
+        printf 'delete table inet portal_tor\n' >> "$RULE_FILE"
+    fi
+    # Remove the previous release's table during migration.
+    if "$NFT" list table inet uz801_tor >/dev/null 2>&1; then
+        printf 'delete table inet uz801_tor\n' >> "$RULE_FILE"
+    fi
+    cat >> "$RULE_FILE" <<EOF
+# Generated by $APP. Do not edit manually.
+table inet portal_tor {
+    set client_ifaces {
+        type ifname
+        elements = { ${nft_set} }
+    }
+    # Management is always permitted only through the USB gadget or Wi-Fi radio.
+    set management_ifaces {
+        type ifname
+        elements = { "usb0", "wlan0" }
+    }
+
+    chain input {
+        type filter hook input priority filter; policy accept;
+        iifname "lo" accept
+        # HTTPS management UI: allow only traffic arriving on USB Ethernet or Wi-Fi.
+        iifname @management_ifaces tcp dport ${WEBUI_PORT} accept
+        iifname != @management_ifaces tcp dport ${WEBUI_PORT} drop
+        # IPv6 client traffic is deliberately blocked: only IPv4 is transparently proxied.
+        iifname @client_ifaces meta nfproto ipv6 drop
+        # Preserve USB-side administration and NetworkManager DHCP.
+        iifname "usb0" tcp dport { 22, 80, 443 } accept
+        iifname @client_ifaces udp dport 67 accept
+        # The redirected services are reachable only from client-facing interfaces.
+        iifname @client_ifaces udp dport ${PIHOLE_PORT} accept
+        iifname @client_ifaces tcp dport { ${PIHOLE_PORT}, ${TOR_TRANS_PORT} } accept
+        iifname != @client_ifaces udp dport ${PIHOLE_PORT} drop
+        iifname != @client_ifaces tcp dport { ${PIHOLE_PORT}, ${TOR_TRANS_PORT}, 22, 80, 443 } drop
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+    }
+}
+EOF
+    "$NFT" -c -f "$RULE_FILE" || die "nftables rejected the generated filter rules. Existing firewall rules were not replaced."
+}
+
+apply_nat_redirects() {
+    local mode="$1" iface chain
+    # Remove only Portal-owned and legacy Portal-owned PREROUTING jumps/chains.
+    for chain in "$NAT_CHAIN" UZ801_TOR; do
+        for iface in usb0 wlan0; do
+            while "$IPT" -t nat -C PREROUTING -i "$iface" -j "$chain" 2>/dev/null; do
+                "$IPT" -t nat -D PREROUTING -i "$iface" -j "$chain"
+            done
+        done
+        if "$IPT" -t nat -S "$chain" >/dev/null 2>&1; then
+            "$IPT" -t nat -F "$chain" || true
+            "$IPT" -t nat -X "$chain" || true
+        fi
+    done
+
+    "$IPT" -t nat -N "$NAT_CHAIN" 2>/dev/null || true
+    "$IPT" -t nat -F "$NAT_CHAIN"
+    case "$mode" in
+        usb-wifi|usb-lte|wifi-lte)
+            "$IPT" -t nat -A "$NAT_CHAIN" -p udp --dport 53 -j REDIRECT --to-ports "$PIHOLE_PORT"
+            "$IPT" -t nat -A "$NAT_CHAIN" -p tcp --dport 53 -j REDIRECT --to-ports "$PIHOLE_PORT"
+            for cidr in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4; do
+                "$IPT" -t nat -A "$NAT_CHAIN" -p tcp -d "$cidr" -j RETURN
+            done
+            "$IPT" -t nat -A "$NAT_CHAIN" -p tcp -j REDIRECT --to-ports "$TOR_TRANS_PORT"
+            while IFS= read -r iface; do
+                [[ -n "$iface" ]] && "$IPT" -t nat -A PREROUTING -i "$iface" -j "$NAT_CHAIN"
+            done < <(client_interfaces_for_mode "$mode")
+            ;;
+        off) ;;
+        *) die "Unknown gateway mode '$mode'." ;;
+    esac
+}
+
+apply_firewall() {
+    local mode="$1"
+    mkdir -p "$APP_DIR"
+    case "$mode" in
+        usb-wifi|usb-lte) printf 'usb0\n' > "$APP_DIR/client-ifaces.list" ;;
+        wifi-lte)         printf 'usb0\nwlan0\n' > "$APP_DIR/client-ifaces.list" ;;
+        off)              [[ -s "$APP_DIR/client-ifaces.list" ]] || printf 'usb0\n' > "$APP_DIR/client-ifaces.list" ;;
+        *) die "Mode must be usb-wifi, usb-lte, wifi-lte, or off." ;;
+    esac
+    write_firewall_file "$mode"
+    # Ensure the kernel REDIRECT target is present after cold boots as well.
+    modprobe xt_REDIRECT || die "Kernel module xt_REDIRECT is unavailable."
+    # Validate iptables REDIRECT support before changing either firewall subsystem.
+    "$IPT" -t nat -N "${NAT_CHAIN}_CHECK" 2>/dev/null || true
+    "$IPT" -t nat -F "${NAT_CHAIN}_CHECK"
+    "$IPT" -t nat -A "${NAT_CHAIN}_CHECK" -p udp --dport 53 -j REDIRECT --to-ports "$PIHOLE_PORT"
+    "$IPT" -t nat -A "${NAT_CHAIN}_CHECK" -p tcp --dport 53 -j REDIRECT --to-ports "$PIHOLE_PORT"
+    "$IPT" -t nat -A "${NAT_CHAIN}_CHECK" -p tcp -j REDIRECT --to-ports "$TOR_TRANS_PORT"
+    "$IPT" -t nat -F "${NAT_CHAIN}_CHECK"
+    "$IPT" -t nat -X "${NAT_CHAIN}_CHECK"
+    "$NFT" -f "$RULE_FILE"
+    apply_nat_redirects "$mode"
+    printf '%s\n' "$mode" > "$STATE_FILE"
+    say "Firewall active for mode '$mode'. Client forwarding is fail-closed."
+}
+
+set_mode_profiles() {
+    local mode="$1"
+    case "$mode" in
+        usb-wifi)
+            set_autoconnect "$WIFI_PROFILE" yes
+            set_autoconnect "$HOTSPOT_PROFILE" no
+            set_autoconnect "$LTE_PROFILE" no
+            nmcli connection down "$HOTSPOT_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection down "$LTE_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection up "$WIFI_PROFILE" || warn "Wi-Fi uplink did not activate. Client traffic remains blocked unless Tor can connect through the selected uplink."
+            ;;
+        usb-lte)
+            set_autoconnect "$WIFI_PROFILE" no
+            set_autoconnect "$HOTSPOT_PROFILE" no
+            set_autoconnect "$LTE_PROFILE" yes
+            nmcli connection down "$HOTSPOT_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection down "$WIFI_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection up "$LTE_PROFILE" || warn "LTE did not activate (a missing SIM is expected until you insert it). No Wi-Fi fallback will be enabled."
+            ;;
+        wifi-lte)
+            set_autoconnect "$WIFI_PROFILE" no
+            set_autoconnect "$HOTSPOT_PROFILE" yes
+            set_autoconnect "$LTE_PROFILE" yes
+            nmcli connection down "$WIFI_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection up "$LTE_PROFILE" || warn "LTE did not activate (a missing SIM is expected until you insert it). The hotspot will still be prepared without an internet fallback."
+            nmcli connection up "$HOTSPOT_PROFILE" || warn "The Openstick hotspot did not activate. Check that the 'hotspot' profile exists and that wlan0 supports AP mode."
+            ;;
+        off)
+            set_autoconnect "$HOTSPOT_PROFILE" no
+            set_autoconnect "$WIFI_PROFILE" no
+            set_autoconnect "$LTE_PROFILE" no
+            nmcli connection down "$HOTSPOT_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection down "$WIFI_PROFILE" >/dev/null 2>&1 || true
+            nmcli connection down "$LTE_PROFILE" >/dev/null 2>&1 || true
+            say "Gateway mode disabled. Wi-Fi/LTE uplinks and hotspot are down; Pi-hole and Tor are stopped; client forwarding remains blocked."
+            ;;
+        *) die "Mode must be usb-wifi, usb-lte, wifi-lte, or off." ;;
+    esac
+}
+
+sync_gateway_services() {
+    local mode="$1"
+    if [[ "$mode" == "off" ]]; then
+        systemctl stop pihole-FTL.service tor@default.service >/dev/null 2>&1 || true
+        # Debian's tor@default.service is a static instance unit: it is started
+        # explicitly by Portal when a gateway mode is selected, not enabled.
+        # Only Pi-hole has a normal installable service unit to disable here.
+        systemctl disable pihole-FTL.service >/dev/null 2>&1 || true
+        say "Pi-hole and Tor services are stopped while the gateway is OFF (this is expected)."
+    else
+        systemctl start tor@default.service || warn "Tor did not start. Redirected client TCP will fail closed. Check journalctl -u tor@default.service -n 80."
+        systemctl start pihole-FTL.service || warn "Pi-hole FTL did not start. Client DNS will fail closed. Check journalctl -u pihole-FTL -n 80."
+    fi
+}
+
+switch_mode() {
+    local mode="$1"
+    [[ -d "$APP_DIR" ]] || die "Not installed. Run '$0 install' first."
+    if ! cmp -s "$0" "$INSTALLER_COPY" 2>/dev/null; then install -m 0755 "$0" "$INSTALLER_COPY"; fi
+    # Apply firewall first, before changing routes or profiles: failure is closed, not open.
+    apply_firewall "$mode"
+    sync_gateway_services "$mode"
+    set_mode_profiles "$mode"
+    say "Selected mode: $mode"
+    status_report
+}
+
+webui_password() {
+    need_root
+    mkdir -p "$APP_DIR"
+    local password
+    password="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+    printf '%s\n' "$password" > "$APP_DIR/webui.password"
+    chmod 0600 "$APP_DIR/webui.password"
+    say "New Web UI password (shown once; save it securely):"
+    printf '\n%s\n\n' "$password"
+}
+
+install_webui() {
+    need_root
+    if ! cmp -s "$0" "$INSTALLER_COPY" 2>/dev/null; then install -m 0755 "$0" "$INSTALLER_COPY"; fi
+    mkdir -p "$APP_DIR" "$WEBUI_DIR"
+    apt-get update
+    apt-get install -y python3 openssl iproute2
+
+    if [[ ! -s "$APP_DIR/webui.password" ]]; then
+        webui_password
+    else
+        chmod 0600 "$APP_DIR/webui.password"
+    fi
+
+    # Create a locally signed TLS certificate. Include current USB/Wi-Fi IPv4 addresses
+    # as SANs so the usual IP-based management URLs are covered when possible.
+    if [[ ! -s "$APP_DIR/webui.crt" || ! -s "$APP_DIR/webui.key" ]]; then
+        local san host ip
+        host="$(hostname)"
+        san="DNS:${host},IP:192.168.5.1"
+        while IFS= read -r ip; do
+            [[ -n "$ip" ]] && san+=",IP:${ip}"
+        done < <(for iface in usb0 wlan0; do /usr/sbin/ip -o -4 addr show dev "$iface" 2>/dev/null | awk '{print $4}' | cut -d/ -f1; done | sort -u)
+        openssl req -x509 -nodes -days 825 -newkey rsa:2048 \
+            -keyout "$APP_DIR/webui.key" -out "$APP_DIR/webui.crt" \
+            -subj "/CN=${host}" -addext "subjectAltName=${san}" >/dev/null 2>&1
+        chmod 0600 "$APP_DIR/webui.key"
+        chmod 0644 "$APP_DIR/webui.crt"
+    fi
+
+    # The embedded server has a strict action allowlist; it never accepts shell commands.
+    cat > "$WEBUI_DIR/server.py" <<'PYWEBUI'
+#!/usr/bin/env python3
+import base64
+import fcntl
+import hmac
+import json
+import os
+import re
+import subprocess
+import ssl
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+CLI = "/usr/local/sbin/portal"
+PASSWORD_FILE = Path("/etc/portal/webui.password")
+CERT_FILE = Path("/etc/portal/webui.crt")
+KEY_FILE = Path("/etc/portal/webui.key")
+LOCK_FILE = "/run/lock/portal-webui.lock"
+PORT = 8443
+
+PAGE = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UZ801 Portal</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#121d30;--panel2:#17243a;--line:#293a55;--text:#e8eef8;--muted:#a9b8ce;--accent:#70b7ff;--good:#4ade80;--warn:#fbbf24;--bad:#fb7185}
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 20% 0,#1a3150 0,transparent 45%),var(--bg);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+main{max-width:1080px;margin:auto;padding:28px 18px 56px}.top{display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:22px}.brand{display:flex;gap:13px;align-items:center}.mark{width:46px;height:46px;border-radius:14px;background:linear-gradient(135deg,#2563eb,#14b8a6);display:grid;place-items:center;font-size:23px;font-weight:800}.eyebrow{color:var(--accent);text-transform:uppercase;letter-spacing:.14em;font-size:11px;font-weight:700}.title{font-size:25px;font-weight:750;letter-spacing:-.03em}.sub{color:var(--muted);font-size:13px}.pill{border:1px solid var(--line);border-radius:999px;padding:6px 11px;color:var(--muted);font-size:12px}
+h2{font-size:17px;margin:26px 0 12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}.panel,.tile,.mode{background:linear-gradient(160deg,var(--panel),#101a2b);border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 10px 30px #0002}.tile .k{color:var(--muted);font-size:12px}.tile .v{font-size:20px;font-weight:700;margin-top:4px;overflow-wrap:anywhere}.tile .hint{font-size:12px;color:var(--muted);margin-top:3px}.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted);margin-right:7px}.dot.good{background:var(--good)}.dot.bad{background:var(--bad)}.dot.warn{background:var(--warn)}
+.modes{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}.mode{display:flex;flex-direction:column;gap:8px}.mode h3{margin:0;font-size:16px}.mode p{margin:0;color:var(--muted);font-size:13px;flex:1}.mode .route{color:var(--accent);font-size:12px;font-weight:650}.mode.active{border-color:#4b9be8;box-shadow:0 0 0 1px #4b9be855,0 10px 30px #0002}
+button{border:0;border-radius:10px;background:#2563eb;color:white;padding:10px 14px;font:600 13px system-ui;cursor:pointer}.field select,.field select option{background:#0a1424;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:10px 12px;min-width:180px;flex:1;font:14px system-ui}button:hover{filter:brightness(1.12)}button:disabled{opacity:.5;cursor:wait}.secondary{background:#263750}.danger{background:#9f3048}.actions{display:flex;gap:9px;flex-wrap:wrap}.explain{font-size:12px;color:var(--muted);margin-top:7px}.field{display:flex;gap:9px;flex-wrap:wrap;margin-top:12px}.field input{background:#0a1424;border:1px solid var(--line);border-radius:9px;padding:10px 12px;color:var(--text);min-width:180px;flex:1;font:14px system-ui}.checkrow{display:flex;gap:9px;align-items:flex-start;color:var(--muted);font-size:13px;margin:10px 0}.checkrow input{margin-top:4px;accent-color:#3b82f6}.statusline{white-space:pre-wrap;overflow-wrap:anywhere;background:#08111e;border:1px solid var(--line);border-radius:12px;padding:13px;color:#c8d8ee;font:12px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace;max-height:430px;overflow:auto}.notice{border-left:3px solid var(--warn);padding:9px 12px;background:#332a1538;color:#e7d6a5;border-radius:5px;font-size:13px}.foot{color:var(--muted);font-size:12px;margin-top:24px}.hidden{display:none!important}a{color:var(--accent)}
+@media(max-width:540px){main{padding:18px 12px 40px}.title{font-size:21px}.top{align-items:flex-start}}
+</style></head><body><main>
+<header class="top"><div class="brand"><div class="mark">U</div><div><div class="eyebrow">Network control</div><div class="title">UZ801 Portal</div><div class="sub">Pi-hole · Tor · USB / Wi-Fi / LTE</div></div></div><div class="pill" id="updated">Connecting…</div></header>
+<div class="notice">This control panel is intended for trusted devices on the USB Ethernet or Wi-Fi interface. Keep the login password private. The HTTPS certificate is locally generated, so your browser may show a one-time certificate warning.</div>
+<h2>Live status</h2><section class="grid">
+<div class="tile"><div class="k">Selected gateway mode</div><div class="v" id="mode">Loading…</div><div class="hint">The active routing profile</div></div>
+<div class="tile"><div class="k">Tor service</div><div class="v" id="tor">—</div><div class="hint">Tor handles client TCP and DNS egress</div></div>
+<div class="tile"><div class="k">Pi-hole</div><div class="v" id="pihole">—</div><div class="hint">DNS filtering on port 5335</div></div>
+<div class="tile"><div class="k">Network addresses</div><div class="v" style="font-size:13px" id="addresses">—</div><div class="hint">USB Ethernet and Wi-Fi IPv4 addresses</div></div>
+</section>
+<h2>Choose a gateway mode</h2><section class="modes">
+<article class="mode" id="card-usb-wifi"><div class="route">MODE 1 · USB CLIENTS</div><h3>USB → Wi-Fi → Tor</h3><p>Devices connected through the UZ801 USB Ethernet gadget use the UZ801's Wi-Fi connection as the uplink. Client DNS goes through Pi-hole and Tor; client TCP is transparently sent through Tor.</p><button onclick="mode('usb-wifi')">Activate Mode 1</button><div class="explain">Use when the UZ801 is connected to an existing Wi-Fi network as a client.</div></article>
+<article class="mode" id="card-usb-lte"><div class="route">MODE 2 · USB CLIENTS</div><h3>USB → LTE → Tor</h3><p>USB Ethernet clients use the cellular modem as their uplink. The configured NetworkManager LTE profile and APN are used. A working SIM and cellular service are required for internet access.</p><button onclick="mode('usb-lte')">Activate Mode 2</button><div class="explain">Wi-Fi uplink is disabled to prevent an unintended fallback.</div></article>
+<article class="mode" id="card-wifi-lte"><div class="route">MODE 3 · WI-FI CLIENTS</div><h3>Wi-Fi hotspot → LTE → Tor</h3><p>The UZ801 creates the configured Wi-Fi hotspot. Connected devices use LTE as the uplink, with DNS filtering and Tor routing. USB Ethernet remains available for administration.</p><button onclick="mode('wifi-lte')">Activate Mode 3</button><div class="explain">The Wi-Fi radio operates as an access point in this mode, not as a Wi-Fi uplink.</div></article>
+</section>
+<div class="panel" style="margin-top:12px"><h3 style="margin:0 0 7px">Gateway OFF</h3><p class="sub">Stops Pi-hole and Tor, disables the hotspot and uplink profiles, and removes DNS/TCP interception. The firewall remains fail-closed: client forwarding stays blocked, so clients cannot bypass Tor by going directly to the internet.</p><button class="danger" onclick="mode('off')">Turn gateway OFF</button></div>
+<h2>Tools and configuration</h2><div class="grid">
+<section class="panel"><h3 style="margin:0">Tor and DNS test</h3><p class="sub">Tests Tor's SOCKS connection and asks Pi-hole to resolve a test domain. A successful result confirms the local Tor/Pi-hole services can reach their test endpoints; it does not test a connected client device.</p><button onclick="action('test')">Run connectivity test</button></section>
+<section class="panel"><h3 style="margin:0">Wi-Fi uplink settings</h3><p class="sub">Choose a detected network or enter an SSID manually. These settings update the saved NetworkManager profile; they do not switch modes immediately. WPA2 passwords are stored by NetworkManager and are never shown back in the portal.</p><div class="field"><button class="secondary" onclick="scanWifi()">Scan networks</button><select id="wifiScan" onchange="if(this.value)document.getElementById('ssid').value=this.value"><option value="">Select a scanned SSID (optional)</option></select></div><div class="field"><input id="ssid" maxlength="32" placeholder="Wi-Fi network name (SSID)" aria-label="Wi-Fi SSID"></div><div class="field"><select id="wifiSecurity"><option value="wpa-psk">WPA/WPA2 Personal</option><option value="open">Open network (no password)</option></select><input id="wifiPassword" type="password" autocomplete="new-password" placeholder="Wi-Fi password (blank keeps saved password)" aria-label="Wi-Fi password"></div><button onclick="saveWifi()">Save Wi-Fi settings</button><div class="explain">Use an 8–63 character WPA/WPA2 password. An open network has no password. Mode 1 uses this saved Wi-Fi connection as its uplink.</div></section>
+<section class="panel"><h3 style="margin:0">Wi-Fi hotspot settings</h3><p class="sub">Customize the SSID and WPA/WPA2 password broadcast by the UZ801 in Mode 3. This edits the existing <b>hotspot</b> NetworkManager profile. Blank password keeps the saved hotspot password.</p><div class="field"><input id="hotspotSsid" maxlength="32" placeholder="Hotspot network name (SSID)" aria-label="Hotspot SSID"><input id="hotspotPass" type="password" autocomplete="new-password" placeholder="Hotspot password (blank keeps saved)" aria-label="Hotspot password"></div><button onclick="saveHotspot()">Save hotspot settings</button><div class="explain">Use an 8–63 character password. The hotspot is activated only in Mode 3; this does not enable Wi-Fi AP/STA concurrency.</div></section>
+<section class="panel"><h3 style="margin:0">LTE / APN settings</h3><p class="sub">Edits the existing NetworkManager profile named <b>lte</b>. The APN is supplied by your mobile carrier. Username, password, SIM PIN, and dial number are optional. Blank credential fields leave saved values unchanged.</p><div class="field"><input id="apn" value="internet" maxlength="64" aria-label="LTE APN" placeholder="APN"></div><div class="field"><input id="lteUser" maxlength="128" autocomplete="off" placeholder="APN username (optional)"><input id="ltePass" type="password" maxlength="128" autocomplete="new-password" placeholder="APN password (blank keeps saved)"></div><div class="field"><input id="ltePin" type="password" maxlength="16" autocomplete="off" placeholder="SIM PIN (optional)"><input id="lteNumber" maxlength="32" placeholder="Dial number (usually *99#)"></div><button onclick="saveLte()">Save LTE settings</button><div class="explain">Saving does not connect the modem. The settings take effect when LTE is next activated. A SIM and carrier service are required for connectivity.</div></section>
+<section class="panel"><h3 style="margin:0">NetworkManager autoconnect</h3><p class="sub">Restores the original autoconnect settings saved when the Portal installer was run. This may cause a different network profile to activate automatically after a reboot.</p><button class="secondary" onclick="action('restore-autoconnect')">Restore original settings</button></section>
+<section class="panel"><h3 style="margin:0;color:var(--bad)">Uninstall Portal and gateway software</h3><p class="sub">Removes Portal, its web UI, Pi-hole, Tor, and Portal-owned firewall/service configuration. NetworkManager, your existing connection profiles, modem drivers, and shared Debian dependencies are preserved. This cannot be undone automatically.</p><button class="danger" onclick="uninstallPortal()">Uninstall everything</button><div class="explain">You will be asked to type REMOVE PORTAL before the uninstall is queued.</div></section>
+</div>
+<h2>Diagnostics</h2><section class="panel"><label class="checkrow"><input id="auto" type="checkbox" checked><span><b>Automatic refresh</b><br>Refresh service and network status every 15 seconds. This only reads status; it does not change the gateway mode.</span></label><label class="checkrow"><input id="advanced" type="checkbox"><span><b>Show detailed command output</b><br>When enabled, show the full status/test output returned by the gateway script. Useful when troubleshooting Tor, Pi-hole, NetworkManager, or firewall problems.</span></label><div class="actions"><button class="secondary" onclick="refresh()">Refresh status now</button><button class="secondary" onclick="showLast()">Show last operation output</button></div><pre id="details" class="statusline hidden" style="margin-top:12px">No diagnostics loaded.</pre></section>
+<p class="foot">UZ801 Portal UI · Local administration only · Management access is restricted by the device firewall to ingress on usb0 and wlan0. The gateway script remains the authoritative controller.</p>
+</main><script>
+let lastOutput='';let busy=false;
+async function request(url,opts={}){const r=await fetch(url,{cache:'no-store',...opts});if(r.status===401){document.getElementById('updated').textContent='Authentication required';throw new Error('Authentication failed. Reload and sign in again.')}const j=await r.json();if(!r.ok||j.ok===false)throw new Error(j.error||'Request failed');return j}
+function detail(s){lastOutput=s||'';const el=document.getElementById('details');if(document.getElementById('advanced').checked){el.textContent=lastOutput;el.classList.remove('hidden')}}
+function stateText(el,val,ok){el.textContent=val;el.style.color=ok?'var(--good)':'var(--warn)'}
+async function refresh(){try{const j=await request('/api/status');document.getElementById('mode').textContent=j.mode||'unknown';stateText(document.getElementById('tor'),j.tor||'unknown',j.tor==='active');stateText(document.getElementById('pihole'),j.pihole||'unknown',j.pihole==='active');document.getElementById('addresses').textContent=j.addresses||'Not currently assigned';document.getElementById('updated').textContent='Updated '+new Date().toLocaleTimeString();['usb-wifi','usb-lte','wifi-lte'].forEach(m=>document.getElementById('card-'+m).classList.toggle('active',j.mode===m));detail(j.output||'');}catch(e){document.getElementById('updated').textContent='Status unavailable';detail(String(e))}}
+async function post(data){return request('/api/action',{method:'POST',headers:{'Content-Type':'application/json','X-Portal-Request':'1'},body:JSON.stringify(data)})}
+async function mode(m){if(busy)return;let names={'usb-wifi':'USB clients → Wi-Fi → Tor','usb-lte':'USB clients → LTE → Tor','wifi-lte':'Wi-Fi hotspot → LTE → Tor','off':'Gateway OFF (fail-closed)'};if(!confirm('Apply '+names[m]+'? Network interfaces may disconnect briefly.'))return;await runAction({action:'mode',mode:m})}
+async function loadConfig(){try{const j=await request('/api/config');document.getElementById('ssid').value=j.ssid||'';document.getElementById('hotspotSsid').value=j.hotspot_ssid||'';document.getElementById('wifiSecurity').value=j.wifi_security||'wpa-psk';document.getElementById('apn').value=j.apn||'internet';document.getElementById('lteUser').value=j.lte_username||'';document.getElementById('lteNumber').value=j.lte_number||'';}catch(e){detail('Could not read saved network settings: '+e.message)}}
+async function scanWifi(){try{const j=await request('/api/wifi-scan');const sel=document.getElementById('wifiScan');sel.innerHTML='<option value="">Select a scanned SSID (optional)</option>';for(const s of j.ssids){const o=document.createElement('option');o.value=s;o.textContent=s;sel.appendChild(o)}if(!j.ssids.length)alert('No Wi-Fi networks were found. You can still enter the SSID manually.')}catch(e){alert('Wi-Fi scan failed: '+e.message)}}
+async function saveWifi(){const ssid=document.getElementById('ssid').value.trim();const security=document.getElementById('wifiSecurity').value;const password=document.getElementById('wifiPassword').value;if(!ssid||ssid.length>32){alert('Enter a Wi-Fi SSID containing 1–32 characters.');return}if(security==='wpa-psk'&&password&&!(password.length>=8&&password.length<=63)&&!(/^[0-9a-fA-F]{64}$/.test(password))){alert('WPA/WPA2 password must be 8–63 characters or 64 hexadecimal characters.');return}await runAction({action:'wifi-config',ssid,security,password:password||'-'});document.getElementById('wifiPassword').value=''}
+async function saveHotspot(){const ssid=document.getElementById('hotspotSsid').value.trim();const password=document.getElementById('hotspotPass').value;if(!ssid||ssid.length>32){alert('Enter a hotspot SSID containing 1–32 characters.');return}if(password&&!(password.length>=8&&password.length<=63)&&!(/^[0-9a-fA-F]{64}$/.test(password))){alert('Hotspot password must be 8–63 characters or 64 hexadecimal characters.');return}await runAction({action:'hotspot-config',ssid,password:password||'-'});document.getElementById('hotspotPass').value=''}
+async function saveLte(){const apn=document.getElementById('apn').value.trim();if(!/^[A-Za-z0-9._-]{1,64}$/.test(apn)){alert('Enter an APN using letters, numbers, dot, underscore or hyphen.');return}await runAction({action:'lte-config',apn,username:document.getElementById('lteUser').value,password:document.getElementById('ltePass').value||'-',pin:document.getElementById('ltePin').value||'-',number:document.getElementById('lteNumber').value||'-'});document.getElementById('ltePass').value='';document.getElementById('ltePin').value=''}
+async function uninstallPortal(){const phrase=prompt('This removes Portal, Pi-hole, Tor and Portal-managed firewall configuration. NetworkManager profiles and modem drivers are preserved. Type REMOVE PORTAL to continue:');if(phrase!=='REMOVE PORTAL')return;try{const j=await post({action:'uninstall',confirmation:phrase});alert(j.message||'Uninstall has been queued. The web interface will shut down shortly.')}catch(e){alert('Could not queue uninstall: '+e.message)}}
+async function action(a){if(a==='restore-autoconnect'&&!confirm('Restore the NetworkManager autoconnect values saved during installation?'))return;await runAction({action:a})}
+async function runAction(data){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);document.getElementById('updated').textContent='Working…';try{const j=await post(data);detail(j.output||'Completed.');alert(j.message||'Operation completed.');await refresh()}catch(e){detail(String(e));alert('Operation failed: '+e.message)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
+function showLast(){const el=document.getElementById('details');el.textContent=lastOutput||'No command output yet.';el.classList.remove('hidden')}
+loadConfig();document.getElementById('advanced').addEventListener('change',e=>{document.getElementById('details').classList.toggle('hidden',!e.target.checked);if(e.target.checked)showLast()});refresh();setInterval(()=>{if(document.getElementById('auto').checked&&!busy)refresh()},15000);
+</script></body></html>'''
+
+
+def run_cli(args, timeout=120):
+    with open(LOCK_FILE, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Another gateway operation is already running. Wait for it to finish and try again.")
+        p = subprocess.run([CLI, *args], text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                           env={**os.environ, "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
+        return p.returncode, p.stdout[-18000:]
+
+
+def network_addresses():
+    out = []
+    for iface in ("usb0", "wlan0"):
+        p = subprocess.run(["/usr/sbin/ip", "-o", "-4", "addr", "show", "dev", iface],
+                           text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ips = re.findall(r"inet\s+(\d+(?:\.\d+){3}/\d+)", p.stdout)
+        out.append(f"{iface}: {', '.join(ips) if ips else 'down / no IPv4 address'}")
+    return "\n".join(out)
+
+
+def nm_value(profile, field):
+    p = subprocess.run(["/usr/bin/nmcli", "-g", field, "connection", "show", profile],
+                       text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    return p.stdout.strip() if p.returncode == 0 else ""
+
+
+def current_config():
+    ssid = nm_value("Wi-Fi connection 1", "802-11-wireless.ssid")
+    sec = nm_value("Wi-Fi connection 1", "802-11-wireless-security.key-mgmt")
+    return {
+        "ssid": ssid,
+        "wifi_security": "open" if not sec else "wpa-psk",
+        "hotspot_ssid": nm_value("hotspot", "802-11-wireless.ssid"),
+        "apn": nm_value("lte", "gsm.apn"),
+        "lte_username": nm_value("lte", "gsm.username"),
+        "lte_number": nm_value("lte", "gsm.number"),
+    }
+
+
+def scan_wifi():
+    p = subprocess.run(["/usr/bin/nmcli", "--terse", "--escape", "no", "-g", "SSID", "device", "wifi", "list", "ifname", "wlan0"],
+                       text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or "NetworkManager could not scan Wi-Fi networks.")
+    seen, ssids = set(), []
+    for line in p.stdout.splitlines():
+        value = line.strip()
+        if value and value not in seen:
+            seen.add(value)
+            ssids.append(value)
+    return ssids[:60]
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "UZ801PortalUI/1.0"
+
+    def log_message(self, fmt, *args):
+        print("portal-webui: " + (fmt % args), flush=True)
+
+    def authorized(self):
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header[6:], validate=True).decode("utf-8")
+            username, password = decoded.split(":", 1)
+            expected = PASSWORD_FILE.read_text().strip()
+            return hmac.compare_digest(username, "admin") and hmac.compare_digest(password, expected)
+        except Exception:
+            return False
+
+    def require_auth(self):
+        if self.authorized():
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="UZ801 Portal", charset="UTF-8"')
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        return False
+
+    def send_json(self, code, obj):
+        raw = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if not self.require_auth():
+            return
+        path = urlparse(self.path).path
+        if path == "/":
+            raw = PAGE.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(raw)
+        elif path == "/api/status":
+            try:
+                rc, output = run_cli(["status"], timeout=30)
+                mode = "unknown"
+                m = re.search(r"^Mode:\s*(\S+)", output, re.M)
+                if m:
+                    mode = m.group(1)
+                tor = "active" if re.search(r"-- Tor --\s*\nactive", output) else "inactive"
+                pihole = "active" if re.search(r"FTL is listening on port 5335", output) else "inactive"
+                self.send_json(200, {"ok": rc == 0, "mode": mode, "tor": tor,
+                                     "pihole": pihole, "addresses": network_addresses(), "output": output})
+            except Exception as e:
+                self.send_json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/config":
+            try:
+                self.send_json(200, {"ok": True, **current_config()})
+            except Exception as e:
+                self.send_json(500, {"ok": False, "error": str(e)})
+        elif path == "/api/wifi-scan":
+            try:
+                self.send_json(200, {"ok": True, "ssids": scan_wifi()})
+            except Exception as e:
+                self.send_json(500, {"ok": False, "error": str(e)})
+        else:
+            self.send_json(404, {"ok": False, "error": "Not found"})
+
+    def do_POST(self):
+        if not self.require_auth():
+            return
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin", "")
+        if self.headers.get("X-Portal-Request") != "1" or origin != "https://" + host:
+            self.send_json(403, {"ok": False, "error": "Request rejected: same-origin confirmation failed."})
+            return
+        if urlparse(self.path).path != "/api/action":
+            self.send_json(404, {"ok": False, "error": "Not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 2 or length > 4096:
+                raise ValueError("Invalid request size.")
+            data = json.loads(self.rfile.read(length))
+            action = data.get("action")
+            if action == "mode":
+                mode = data.get("mode", "")
+                if mode not in ("usb-wifi", "usb-lte", "wifi-lte", "off"):
+                    raise ValueError("Unsupported gateway mode.")
+                rc, output = run_cli(["mode", mode], timeout=150)
+                message = "Gateway mode changed to " + mode + "." if rc == 0 else "Gateway mode command reported an error."
+            elif action == "test":
+                rc, output = run_cli(["test"], timeout=100)
+                message = "Tor and Pi-hole test completed." if rc == 0 else "Tor or Pi-hole test failed. See output."
+            elif action == "apn":
+                apn = str(data.get("apn", ""))
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", apn):
+                    raise ValueError("Invalid APN. Use 1–64 letters, numbers, dots, underscores or hyphens.")
+                rc, output = run_cli(["apn", apn], timeout=30)
+                message = "LTE APN saved as " + apn + "."
+            elif action == "wifi-config":
+                ssid = str(data.get("ssid", ""))
+                security = str(data.get("security", "wpa-psk"))
+                password = str(data.get("password", "-"))
+                if not ssid or len(ssid) > 32 or security not in ("open", "wpa-psk"):
+                    raise ValueError("Invalid Wi-Fi SSID or security mode.")
+                if security == "wpa-psk" and password != "-" and password and not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
+                    raise ValueError("WPA/WPA2 password must be 8–63 characters or 64 hexadecimal characters.")
+                rc, output = run_cli(["wifi-config", ssid, security, password or "-"], timeout=45)
+                message = "Wi-Fi settings saved. Activate USB → Wi-Fi mode to connect." if rc == 0 else "Wi-Fi settings could not be saved."
+            elif action == "hotspot-config":
+                ssid = str(data.get("ssid", ""))
+                password = str(data.get("password", "-"))
+                if not ssid or len(ssid) > 32:
+                    raise ValueError("Invalid hotspot SSID.")
+                if password != "-" and password and not (8 <= len(password) <= 63 or re.fullmatch(r"[0-9a-fA-F]{64}", password)):
+                    raise ValueError("Hotspot password must be 8–63 characters or 64 hexadecimal characters.")
+                rc, output = run_cli(["hotspot-config", ssid, password or "-"], timeout=45)
+                message = "Wi-Fi hotspot settings saved. Activate Mode 3 to use them." if rc == 0 else "Hotspot settings could not be saved."
+            elif action == "lte-config":
+                apn = str(data.get("apn", ""))
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", apn):
+                    raise ValueError("Invalid APN.")
+                args = ["lte-config", apn]
+                for key in ("username", "password", "pin", "number"):
+                    value = str(data.get(key, "-"))
+                    if len(value) > 128:
+                        raise ValueError("LTE field is too long.")
+                    args.append(value if value else "-")
+                rc, output = run_cli(args, timeout=45)
+                message = "LTE/APN settings saved. Activate an LTE mode to reconnect." if rc == 0 else "LTE settings could not be saved."
+            elif action == "uninstall":
+                if data.get("confirmation") != "REMOVE PORTAL":
+                    raise ValueError("Uninstall confirmation did not match.")
+                p = subprocess.run(["/usr/bin/systemd-run", "--unit=portal-uninstall", "--collect", "--no-block",
+                                    "/bin/sh", "-c", "sleep 3; exec /usr/local/sbin/portal uninstall --yes"],
+                                   text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+                rc, output = p.returncode, p.stdout
+                message = "Uninstall was queued. The portal will close in a few seconds while Pi-hole, Tor, and Portal components are removed." if rc == 0 else "Could not queue uninstall."
+            elif action == "restore-autoconnect":
+                rc, output = run_cli(["restore-autoconnect"], timeout=60)
+                message = "Saved NetworkManager autoconnect settings restored." if rc == 0 else "Restore command reported an error."
+            else:
+                raise ValueError("Unsupported action.")
+            self.send_json(200 if rc == 0 else 500,
+                           {"ok": rc == 0, "message": message, "output": output})
+        except subprocess.TimeoutExpired:
+            self.send_json(504, {"ok": False, "error": "The operation timed out. Check the gateway service logs and status."})
+        except Exception as e:
+            self.send_json(400, {"ok": False, "error": str(e)})
+
+
+def main():
+    if not PASSWORD_FILE.is_file() or not CERT_FILE.is_file() or not KEY_FILE.is_file():
+        raise SystemExit("Portal Web UI credentials/certificate are missing. Run: sudo portal install")
+    httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
+    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
+    print(f"UZ801 Portal Web UI listening on HTTPS port {PORT}", flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+PYWEBUI
+    chmod 0755 "$WEBUI_DIR/server.py"
+
+    cat > "/etc/systemd/system/${WEBUI_SERVICE}" <<EOF
+[Unit]
+Description=UZ801 Portal HTTPS Web UI
+After=network-online.target NetworkManager.service portal-firewall.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 ${WEBUI_DIR}/server.py
+Restart=on-failure
+RestartSec=3
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    # Regenerate/apply the current firewall rules with the dedicated management port.
+    local mode=off
+    [[ -f "$STATE_FILE" ]] && mode="$(cat "$STATE_FILE")"
+    case "$mode" in usb-wifi|usb-lte|wifi-lte|off) ;; *) mode=off ;; esac
+    apply_firewall "$mode"
+    systemctl daemon-reload
+    systemctl enable --now "$WEBUI_SERVICE"
+
+    say "Web UI installed and enabled."
+    say "USB Ethernet URL: https://192.168.5.1:${WEBUI_PORT}/"
+    say "Wi-Fi URL: use the current wlan0 IPv4 address shown by '$INSTALLER_COPY status'."
+    say "Login: username admin, password stored in $APP_DIR/webui.password"
+    say "To display/reset the password: sudo $INSTALLER_COPY webui-password"
+    say "The firewall permits TCP ${WEBUI_PORT} only when traffic enters usb0 or wlan0."
+}
+
+install_gateway() {
+    need_root
+    mkdir -p "$APP_DIR" "$BACKUP_DIR"
+    # Migrate settings/backups from the previous uz801-gateway release.
+    if [[ -d /etc/uz801-gateway ]]; then
+        for f in mode client-ifaces.list original-autoconnect.tsv; do
+            [[ -e "$APP_DIR/$f" || ! -e "/etc/uz801-gateway/$f" ]] || cp -a "/etc/uz801-gateway/$f" "$APP_DIR/$f"
+        done
+    fi
+    if [[ -d /var/backups/uz801-gateway ]]; then
+        mkdir -p "$BACKUP_DIR"
+        cp -an /var/backups/uz801-gateway/. "$BACKUP_DIR/" 2>/dev/null || true
+    fi
+    rm -rf /etc/uz801-gateway
+    if ! cmp -s "$0" "$INSTALLER_COPY" 2>/dev/null; then install -m 0755 "$0" "$INSTALLER_COPY"; fi
+    systemctl disable --now uz801-gateway-webui.service uz801-gateway-firewall.service >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/uz801-gateway-webui.service /etc/systemd/system/uz801-gateway-firewall.service
+    rm -f /etc/systemd/system/NetworkManager.service.d/uz801-firewall.conf
+    rm -f /usr/local/sbin/uz801-gateway
+    rm -rf /usr/local/lib/uz801-gateway-webui
+    systemctl daemon-reload
+
+    local ram_mb disk_mb host
+    ram_mb="$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)"
+    disk_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+    say "Detected RAM: ${ram_mb} MiB; free root filesystem: ${disk_mb} MiB."
+    if (( ram_mb < 512 )); then
+        warn "Pi-hole's published minimum is 512 MiB RAM. This OpenStick exposes about ${ram_mb} MiB. ZRAM will be enabled, but installation/performance is not guaranteed."
+        read -r -p "Type CONTINUE to proceed anyway: " answer
+        [[ "$answer" == "CONTINUE" ]] || die "Installation cancelled."
+    fi
+    (( disk_mb >= 2048 )) || die "Pi-hole recommends at least 2 GiB free disk space; only ${disk_mb} MiB is available."
+
+    backup_file /etc/hosts
+    backup_file "$TORRC"
+    backup_file /etc/default/zramswap
+    backup_file /etc/systemd/system/pihole-FTL.service.d/00-portal-bootstrap.conf
+    backup_file /etc/systemd/system/NetworkManager.service.d/portal-firewall.conf
+    save_original_autoconnect
+
+    # Fix the existing sudo hostname warning without replacing other hosts entries.
+    host="$(hostname)"
+    if ! grep -Eq "(^|[[:space:]])${host}([[:space:]]|$)" /etc/hosts; then
+        printf '127.0.1.1\t%s\n' "$host" >> /etc/hosts
+        say "Added the missing /etc/hosts mapping for $host."
+    fi
+
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get install -y tor nftables iptables kmod zram-tools curl ca-certificates dnsutils iproute2
+    unset DEBIAN_FRONTEND
+
+    # Load the kernel REDIRECT target used by iptables-nft.
+    modprobe xt_REDIRECT || die "Kernel module xt_REDIRECT is unavailable; cannot build the Tor redirect gateway."
+    "$IPT" --version | grep -q "nf_tables" || die "This script requires the iptables-nft backend (iptables v1.8+ with nf_tables)."
+
+    # Install the kill switch immediately, before Tor/Pi-hole setup can take time.
+    # Until a gateway mode is explicitly selected, client forwarding stays blocked.
+    printf 'off\n' > "$STATE_FILE"
+    printf 'usb0\n' > "$APP_DIR/client-ifaces.list"
+    write_firewall_file off
+    "$NFT" -f "$RULE_FILE"
+    apply_nat_redirects off
+
+    # ZRAM is compressed swap, not additional physical RAM. Keep it modest.
+    if [[ -f /etc/default/zramswap ]]; then
+        cat > /etc/default/zramswap <<'EOF'
+ALGO=zstd
+PERCENT=50
+PRIORITY=100
+EOF
+        systemctl enable --now zramswap.service || warn "Could not start zramswap; check systemctl status zramswap."
+    fi
+
+    write_tor_config
+    # Debian packages tor@default.service as a static instance unit. It cannot
+    # be enabled directly; Portal starts it when a gateway mode is activated.
+    systemctl start tor@default.service || die "Could not start tor@default.service. Check: journalctl -u tor@default.service -n 80"
+
+    if ! command -v pihole-FTL >/dev/null 2>&1; then
+        say "Starting the official Pi-hole installer. Complete its interactive prompts."
+        say "Use usb0 / 192.168.5.1 if it asks you to select the existing static interface. Do NOT enable Pi-hole DHCP; NetworkManager already provides DHCP. The DNS upstream will be replaced with Tor after installation."
+        # Pi-hole's default DNS port 53 is occupied by NetworkManager's dnsmasq.
+        # This temporary systemd setting lets FTL start on 5335 during installation.
+        mkdir -p /etc/systemd/system/pihole-FTL.service.d
+        cat > /etc/systemd/system/pihole-FTL.service.d/00-portal-bootstrap.conf <<'EOF'
+[Service]
+Environment=FTLCONF_dns_port=5335
+EOF
+        systemctl daemon-reload
+        curl -fsSL https://install.pi-hole.net -o /root/portal-pihole-install.sh
+        bash /root/portal-pihole-install.sh
+        command -v pihole-FTL >/dev/null 2>&1 || die "Pi-hole installer did not complete. Re-run '$INSTALLER_COPY install' after resolving its error."
+        rm -f /etc/systemd/system/pihole-FTL.service.d/00-portal-bootstrap.conf
+        systemctl daemon-reload
+    else
+        say "Pi-hole FTL is already installed; keeping its existing installation."
+    fi
+
+    write_pihole_config
+    systemctl enable pihole-FTL.service
+    systemctl restart pihole-FTL.service || die "Pi-hole FTL failed to start. Check: journalctl -u pihole-FTL -n 80"
+
+    # Default to OFF until the operator explicitly selects an uplink mode.
+    printf 'off\n' > "$STATE_FILE"
+    printf 'usb0\n' > "$APP_DIR/client-ifaces.list"
+    write_firewall_file off
+    "$NFT" -f "$RULE_FILE"
+    apply_nat_redirects off
+
+    cat > /etc/systemd/system/portal-firewall.service <<EOF
+[Unit]
+Description=UZ801 Tor gateway fail-closed firewall
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=${INSTALLER_COPY} boot-firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    mkdir -p /etc/systemd/system/NetworkManager.service.d
+    cat > /etc/systemd/system/NetworkManager.service.d/portal-firewall.conf <<'EOF'
+[Unit]
+Requires=portal-firewall.service
+After=portal-firewall.service
+EOF
+    systemctl daemon-reload
+    systemctl enable portal-firewall.service
+    systemctl restart portal-firewall.service
+    sync_gateway_services off
+    install_webui
+
+    say "Installation/configuration completed. The gateway is currently OFF (fail-closed)."
+    say "Set the Pi-hole web password with: pihole setpassword"
+    say "Choose a mode with: $INSTALLER_COPY mode usb-wifi"
+    say "Modes: usb-wifi | usb-lte | wifi-lte | off"
+}
+
+boot_firewall() {
+    need_root
+    local mode=off
+    [[ -f "$STATE_FILE" ]] && mode="$(cat "$STATE_FILE")"
+    case "$mode" in usb-wifi|usb-lte|wifi-lte|off) ;; *) mode=off ;; esac
+    apply_firewall "$mode"
+    sync_gateway_services "$mode"
+}
+
+status_report() {
+    local mode=off
+    [[ -f "$STATE_FILE" ]] && mode="$(cat "$STATE_FILE")"
+    echo
+    echo "===== UZ801 PORTAL STATUS ====="
+    printf 'Mode: %s\n' "$mode"
+    printf '\n-- NetworkManager --\n'
+    nmcli -f NAME,TYPE,DEVICE connection show --active 2>/dev/null || true
+    printf '\n-- Default route --\n'
+    ip -4 route show default 2>/dev/null || true
+    printf '\n-- Tor --\n'
+    if [[ "$mode" == "off" ]]; then
+        systemctl is-active tor@default.service 2>/dev/null || echo "inactive (expected: gateway mode OFF)"
+    else
+        systemctl is-active tor@default.service 2>/dev/null || echo "not active (check: journalctl -u tor@default.service -n 80)"
+    fi
+    printf '\n-- Pi-hole --\n'
+    if command -v pihole-FTL >/dev/null 2>&1; then
+        if [[ "$mode" == "off" ]]; then
+            systemctl is-active pihole-FTL.service 2>/dev/null || echo "inactive (expected: gateway mode OFF)"
+        else
+            systemctl is-active pihole-FTL.service 2>/dev/null || echo "not active (check: journalctl -u pihole-FTL.service -n 80)"
+            pihole status || true
+        fi
+    else
+        echo "Not installed"
+    fi
+    printf '\n-- Listener ports --\n'
+    ss -lntup 2>/dev/null | grep -E ':(53|5335|5353|9040|9050)([[:space:]]|$)' || true
+    printf '\n-- Web UI --\n'
+    systemctl is-active portal-webui.service 2>/dev/null || true
+    printf '\n-- Gateway firewall --\n'
+    "$NFT" list table inet portal_tor 2>/dev/null || echo "Portal firewall table not loaded"
+    printf '\n-- UZ801 NAT redirect rules --\n'
+    "$IPT" -t nat -S "$NAT_CHAIN" 2>/dev/null || echo "No UZ801 NAT redirect chain"
+    echo "================================"
+}
+
+tor_test() {
+    command -v curl >/dev/null 2>&1 || die "curl is not installed."
+    say "Testing Tor SOCKS5 connection (this may take a minute on first bootstrap)."
+    curl --connect-timeout 20 --max-time 60 --socks5-hostname 127.0.0.1:9050 -fsS https://check.torproject.org/api/ip || die "Tor SOCKS test failed. Check Tor bootstrap: journalctl -u tor@default.service -n 80"
+    echo
+    say "Testing Pi-hole DNS listener on port $PIHOLE_PORT."
+    if command -v dig >/dev/null 2>&1; then
+        dig +time=5 +tries=1 @127.0.0.1 -p "$PIHOLE_PORT" example.com A || die "Pi-hole DNS test failed."
+    else
+        warn "dig is unavailable; install dnsutils to test DNS."
+    fi
+}
+
+set_apn() {
+    local apn="$1"
+    [[ -n "$apn" ]] || die "Usage: $INSTALLER_COPY apn <apn-name>"
+    profile_exists "$LTE_PROFILE" || die "NetworkManager profile '$LTE_PROFILE' was not found."
+    nmcli connection modify "$LTE_PROFILE" gsm.apn "$apn"
+    say "LTE APN set to '$apn'. It will be used next time LTE connects."
+}
+
+set_wifi_config() {
+    local ssid="$1" security="$2" password="${3:--}"
+    [[ -n "$ssid" && ${#ssid} -le 32 ]] || die "Wi-Fi SSID must contain 1–32 characters."
+    [[ "$security" == "open" || "$security" == "wpa-psk" ]] || die "Wi-Fi security must be open or wpa-psk."
+    if [[ "$security" == "wpa-psk" && "$password" == "-" ]]; then
+        local saved=""
+        if profile_exists "$WIFI_PROFILE"; then
+            saved="$(nmcli -g 802-11-wireless-security.psk connection show "$WIFI_PROFILE" 2>/dev/null || true)"
+        fi
+        [[ -n "$saved" ]] || die "Enter a WPA/WPA2 password before creating this Wi-Fi profile."
+    fi
+    if ! profile_exists "$WIFI_PROFILE"; then
+        nmcli connection add type wifi ifname wlan0 con-name "$WIFI_PROFILE" ssid "$ssid" >/dev/null
+    fi
+    nmcli connection modify "$WIFI_PROFILE" connection.interface-name wlan0 \
+        802-11-wireless.mode infrastructure 802-11-wireless.ssid "$ssid" \
+        connection.autoconnect yes
+    if [[ "$security" == "open" ]]; then
+        nmcli connection modify "$WIFI_PROFILE" 802-11-wireless-security.key-mgmt "" 802-11-wireless-security.psk ""
+    else
+        nmcli connection modify "$WIFI_PROFILE" 802-11-wireless-security.key-mgmt wpa-psk
+        if [[ "$password" != "-" && -n "$password" ]]; then
+            [[ ${#password} -ge 8 && ${#password} -le 63 ]] || [[ "$password" =~ ^[[:xdigit:]]{64}$ ]] || die "WPA2 password must be 8–63 characters or 64 hexadecimal characters."
+            nmcli connection modify "$WIFI_PROFILE" 802-11-wireless-security.psk "$password"
+        else
+            local saved
+            saved="$(nmcli -g 802-11-wireless-security.psk connection show "$WIFI_PROFILE" 2>/dev/null || true)"
+            [[ -n "$saved" ]] || die "This Wi-Fi profile has no saved password. Enter one before saving WPA-PSK security."
+        fi
+    fi
+    say "Wi-Fi profile '$WIFI_PROFILE' saved for SSID '$ssid'. It will be used the next time USB → Wi-Fi mode is activated."
+}
+
+set_hotspot_config() {
+    local ssid="$1" password="${2:--}"
+    [[ -n "$ssid" && ${#ssid} -le 32 ]] || die "Hotspot SSID must contain 1–32 characters."
+    if [[ "$password" != "-" && -n "$password" ]]; then
+        [[ ${#password} -ge 8 && ${#password} -le 63 ]] || [[ "$password" =~ ^[[:xdigit:]]{64}$ ]] || die "Hotspot password must be 8–63 characters or 64 hexadecimal characters."
+    else
+        local saved=""
+        if profile_exists "$HOTSPOT_PROFILE"; then
+            saved="$(nmcli -g 802-11-wireless-security.psk connection show "$HOTSPOT_PROFILE" 2>/dev/null || true)"
+        fi
+        [[ -n "$saved" ]] || die "Enter a WPA/WPA2 password before creating this hotspot profile."
+    fi
+    if ! profile_exists "$HOTSPOT_PROFILE"; then
+        nmcli connection add type wifi ifname wlan0 con-name "$HOTSPOT_PROFILE" ssid "$ssid" >/dev/null
+    fi
+    nmcli connection modify "$HOTSPOT_PROFILE" connection.interface-name wlan0 \
+        802-11-wireless.mode ap 802-11-wireless.ssid "$ssid" \
+        802-11-wireless-security.key-mgmt wpa-psk ipv4.method shared \
+        connection.autoconnect no
+    if [[ "$password" != "-" && -n "$password" ]]; then
+        nmcli connection modify "$HOTSPOT_PROFILE" 802-11-wireless-security.psk "$password"
+    fi
+    say "Wi-Fi hotspot profile '$HOTSPOT_PROFILE' saved. It will be used in Wi-Fi hotspot → LTE mode."
+}
+
+set_lte_config() {
+    local apn="$1" username="${2:--}" password="${3:--}" pin="${4:--}" number="${5:--}"
+    [[ -n "$apn" && ${#apn} -le 64 && "$apn" =~ ^[A-Za-z0-9._-]+$ ]] || die "APN must use 1–64 letters, numbers, dots, underscores or hyphens."
+    profile_exists "$LTE_PROFILE" || die "NetworkManager profile '$LTE_PROFILE' was not found."
+    nmcli connection modify "$LTE_PROFILE" gsm.apn "$apn"
+    [[ "$username" == "-" ]] || nmcli connection modify "$LTE_PROFILE" gsm.username "$username"
+    [[ "$password" == "-" ]] || nmcli connection modify "$LTE_PROFILE" gsm.password "$password"
+    [[ "$pin" == "-" ]] || nmcli connection modify "$LTE_PROFILE" gsm.pin "$pin"
+    [[ "$number" == "-" ]] || nmcli connection modify "$LTE_PROFILE" gsm.number "$number"
+    say "LTE profile '$LTE_PROFILE' saved. Blank optional fields were left unchanged; reconnect LTE to apply."
+}
+
+restore_backup_file() {
+    local path="$1" old="$2" backup=""
+    if [[ -e "$BACKUP_DIR/${path#/}" ]]; then backup="$BACKUP_DIR/${path#/}"; fi
+    if [[ -z "$backup" && -e "$old/${path#/}" ]]; then backup="$old/${path#/}"; fi
+    if [[ -n "$backup" ]]; then
+        mkdir -p "$(dirname "$path")"
+        cp -a "$backup" "$path"
+        say "Restored $path from its pre-Portal backup."
+    fi
+}
+
+uninstall_portal() {
+    need_root
+    local answer old_backup="/var/backups/uz801-gateway" profile value
+    if [[ "${1:-}" != "--yes" ]]; then
+        echo "This removes Portal, its web UI, Pi-hole, Tor, and Portal-owned firewall/service configuration."
+        echo "NetworkManager, modem drivers, and existing Wi-Fi/USB/LTE profiles will be preserved."
+        read -r -p "Type REMOVE PORTAL to continue: " answer
+        [[ "$answer" == "REMOVE PORTAL" ]] || die "Uninstall cancelled."
+    fi
+
+    say "Stopping Portal gateway modes and restoring NetworkManager autoconnect values."
+    # Restore profile autoconnect values saved by either the current or previous release.
+    for statefile in "$APP_DIR/original-autoconnect.tsv" "/etc/uz801-gateway/original-autoconnect.tsv"; do
+        [[ -f "$statefile" ]] || continue
+        while IFS=$'\t' read -r profile value; do
+            [[ -n "$profile" && -n "$value" ]] || continue
+            if profile_exists "$profile"; then nmcli connection modify "$profile" connection.autoconnect "$value" || true; fi
+        done < "$statefile"
+    done
+    for profile in "$HOTSPOT_PROFILE" "$WIFI_PROFILE" "$LTE_PROFILE"; do
+        nmcli connection down "$profile" >/dev/null 2>&1 || true
+    done
+
+    # Remove only Portal's own NAT chains and jumps; leave NetworkManager's rules untouched.
+    if [[ -x "$IPT" ]]; then
+        for chain in "$NAT_CHAIN" UZ801_TOR; do
+            for iface in usb0 wlan0; do
+                while "$IPT" -t nat -C PREROUTING -i "$iface" -j "$chain" 2>/dev/null; do
+                    "$IPT" -t nat -D PREROUTING -i "$iface" -j "$chain" || break
+                done
+            done
+            "$IPT" -t nat -F "$chain" 2>/dev/null || true
+            "$IPT" -t nat -X "$chain" 2>/dev/null || true
+        done
+        for chain in PORTAL_TOR_CHECK UZ801_TOR_CHECK; do
+            "$IPT" -t nat -F "$chain" 2>/dev/null || true
+            "$IPT" -t nat -X "$chain" 2>/dev/null || true
+        done
+    fi
+    "$NFT" delete table inet portal_tor 2>/dev/null || true
+    "$NFT" delete table inet uz801_tor 2>/dev/null || true
+
+    # Stop/disable current and legacy services before removing their units.
+    for service in portal-webui.service portal-firewall.service uz801-gateway-webui.service uz801-gateway-firewall.service tor@default.service tor.service pihole-FTL.service; do
+        systemctl disable --now "$service" >/dev/null 2>&1 || true
+    done
+    rm -f /etc/systemd/system/portal-webui.service /etc/systemd/system/portal-firewall.service \
+          /etc/systemd/system/uz801-gateway-webui.service /etc/systemd/system/uz801-gateway-firewall.service
+    rm -f /etc/systemd/system/NetworkManager.service.d/portal-firewall.conf \
+          /etc/systemd/system/NetworkManager.service.d/uz801-firewall.conf
+    rm -f /etc/systemd/system/pihole-FTL.service.d/00-portal-bootstrap.conf \
+          /etc/systemd/system/pihole-FTL.service.d/00-uz801-bootstrap.conf
+    rmdir /etc/systemd/system/pihole-FTL.service.d 2>/dev/null || true
+    systemctl daemon-reload
+
+    # Restore files Portal modified, if a pre-install copy exists.
+    restore_backup_file /etc/systemd/system/NetworkManager.service.d/portal-firewall.conf "$old_backup"
+    restore_backup_file /etc/systemd/system/NetworkManager.service.d/uz801-firewall.conf "$old_backup"
+    systemctl daemon-reload
+
+    # Use Pi-hole's own uninstaller. Answer yes to uninstall Pi-hole and no to removing
+    # shared Debian dependencies (Pi-hole explicitly warns that required packages may be shared).
+    if command -v pihole >/dev/null 2>&1; then
+        say "Running the official Pi-hole uninstaller; shared dependencies will be retained."
+        set +e
+        timeout 300 bash -c '{ printf "y\n"; yes n; } | pihole uninstall'
+        local pirc=$?
+        set -e
+        if (( pirc != 0 )); then warn "Pi-hole uninstaller returned $pirc. Run 'sudo pihole uninstall' manually to finish any remaining prompts."; fi
+    fi
+
+    # ZRAM is part of the Portal setup. If a pre-existing zramswap config was backed up,
+    # preserve its package/configuration; otherwise remove the ZRAM tools installed by Portal.
+    if [[ -e "$BACKUP_DIR/etc/default/zramswap" || -e "$old_backup/etc/default/zramswap" ]]; then
+        restore_backup_file /etc/default/zramswap "$old_backup"
+    else
+        systemctl disable --now zramswap.service >/dev/null 2>&1 || true
+        if dpkg-query -W -f='${db:Status-Status}' zram-tools 2>/dev/null | grep -qx installed; then
+            apt-get purge -y zram-tools || warn "Could not purge zram-tools; remove it manually if desired."
+        fi
+    fi
+
+    # Remove Tor itself, but intentionally do not apt autoremove shared dependencies.
+    local -a tor_packages=()
+    for pkg in tor tor-geoipdb; do
+        if dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null | grep -qx installed; then
+            tor_packages+=("$pkg")
+        fi
+    done
+    if (( ${#tor_packages[@]} > 0 )); then
+        apt-get purge -y "${tor_packages[@]}" || warn "Tor package purge failed; remove it manually with apt-get purge tor."
+    fi
+    # Restore any Tor configuration that existed before Portal, after package purge.
+    restore_backup_file "$TORRC" "$old_backup"
+
+    # Restore only the hostname mapping Portal appended, without replacing later /etc/hosts edits.
+    local host hosts_backup
+    host="$(hostname)"
+    hosts_backup="$BACKUP_DIR/etc/hosts"
+    [[ -f "$hosts_backup" ]] || hosts_backup="$old_backup/etc/hosts"
+    if [[ -f "$hosts_backup" ]] && ! grep -Eq "(^|[[:space:]])${host}([[:space:]]|$)" "$hosts_backup"; then
+        sed -i -E "/^127\.0\.1\.1[[:space:]]+${host}([[:space:]]|$)/d" /etc/hosts
+    fi
+
+    # Clean Portal files and the legacy install from the prior release.
+    rm -rf "$WEBUI_DIR" /usr/local/lib/uz801-gateway-webui
+    rm -f "$INSTALLER_COPY" /usr/local/sbin/uz801-gateway
+    rm -rf "$APP_DIR" /etc/uz801-gateway
+    rm -rf "$BACKUP_DIR" "$old_backup"
+    rm -f /root/portal-pihole-install.sh /root/uz801-pihole-install.sh
+    systemctl daemon-reload
+    say "Portal uninstall completed. NetworkManager, connection profiles, modem drivers, and shared packages were preserved."
+}
+
+menu() {
+    while true; do
+        echo
+        echo "====== UZ801 PORTAL ======"
+        echo "1) Install/configure Pi-hole + Tor + firewall"
+        echo "2) Mode 1: USB clients -> Wi-Fi uplink -> Tor"
+        echo "3) Mode 2: USB clients -> LTE uplink -> Tor"
+        echo "4) Mode 3: Wi-Fi hotspot clients -> LTE -> Tor"
+        echo "5) Disable gateway (kill switch remains active)"
+        echo "6) Status"
+        echo "7) Test Tor and Pi-hole DNS"
+        echo "8) Change LTE APN"
+        echo "9) Restore original NetworkManager autoconnect settings"
+        echo "10) Install/repair complete Portal (gateway + web UI)"
+        echo "11) Generate a new Portal password"
+        echo "12) Configure Wi-Fi uplink manually"
+        echo "13) Configure LTE/APN credentials"
+        echo "14) Configure Wi-Fi hotspot SSID/password"
+        echo "15) Uninstall Portal, Pi-hole and Tor"
+        echo "0) Exit"
+        read -r -p "Select: " choice
+        case "$choice" in
+            1) install_gateway ;;
+            2) switch_mode usb-wifi ;;
+            3) switch_mode usb-lte ;;
+            4) switch_mode wifi-lte ;;
+            5) switch_mode off ;;
+            6) status_report ;;
+            7) tor_test ;;
+            8) read -r -p "LTE APN [internet]: " apn; set_apn "${apn:-internet}" ;;
+            9) restore_autoconnect ;;
+            10) install_gateway ;;
+            11) webui_password ;;
+            12) read -r -p "Wi-Fi SSID: " ssid; read -r -p "Security (wpa-psk/open) [wpa-psk]: " sec; read -r -s -p "Wi-Fi password (blank keeps saved): " pass; echo; set_wifi_config "$ssid" "${sec:-wpa-psk}" "${pass:--}" ;;
+            13) read -r -p "APN [internet]: " apn; read -r -p "Username (blank keeps saved): " user; read -r -s -p "Password (blank keeps saved): " pass; echo; read -r -s -p "SIM PIN (blank keeps saved): " pin; echo; read -r -p "Dial number (blank keeps saved): " number; set_lte_config "${apn:-internet}" "${user:--}" "${pass:--}" "${pin:--}" "${number:--}" ;;
+            14) read -r -p "Hotspot SSID: " ssid; read -r -s -p "Hotspot password (blank keeps saved): " pass; echo; set_hotspot_config "$ssid" "${pass:--}" ;;
+            15) uninstall_portal ;;
+            0) exit 0 ;;
+            *) warn "Invalid selection." ;;
+        esac
+    done
+}
+
+main() {
+    need_root
+    local cmd="${1:-menu}"
+    case "$cmd" in
+        install|webui-install|install-webui) install_gateway ;;
+        mode) [[ $# -ge 2 ]] || die "Usage: $INSTALLER_COPY mode usb-wifi|usb-lte|wifi-lte|off"; switch_mode "$2" ;;
+        status) status_report ;;
+        test) tor_test ;;
+        apn) [[ $# -ge 2 ]] || die "Usage: $INSTALLER_COPY apn <apn-name>"; set_apn "$2" ;;
+        wifi-config) [[ $# -ge 4 ]] || die "Usage: $INSTALLER_COPY wifi-config <ssid> <wpa-psk|open> <password|->"; set_wifi_config "$2" "$3" "$4" ;;
+        lte-config) [[ $# -ge 2 ]] || die "Usage: $INSTALLER_COPY lte-config <apn> [username|-] [password|-] [pin|-] [number|-]"; set_lte_config "$2" "${3:--}" "${4:--}" "${5:--}" "${6:--}" ;;
+        hotspot-config) [[ $# -ge 3 ]] || die "Usage: $INSTALLER_COPY hotspot-config <ssid> <password|->"; set_hotspot_config "$2" "$3" ;;
+        uninstall) uninstall_portal "${2:-}" ;;
+        restore-autoconnect) restore_autoconnect ;;
+        boot-firewall) boot_firewall ;;
+        webui-password) webui_password ;;
+        menu) menu ;;
+        *)
+            echo "Usage: $0 {install|mode <usb-wifi|usb-lte|wifi-lte|off>|status|test|apn <name>|wifi-config <ssid> <wpa-psk|open> <password|->|lte-config <apn> [username|-] [password|-] [pin|-] [number|-]|hotspot-config <ssid> <password|->|restore-autoconnect|webui-install|webui-password|uninstall|menu}"
+            exit 2
+            ;;
+    esac
+}
+
+main "$@"
