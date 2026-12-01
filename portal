@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
-# Author: Anima1111
 # UZ801 Pi-hole + Tor gateway manager
 # Debian 13 / NetworkManager / nftables
 # Modes: usb-wifi, usb-lte, wifi-lte, off
-
 set -Eeuo pipefail
 
 APP="portal"
@@ -22,6 +20,11 @@ TOR_TRANS_PORT=9040
 WEBUI_PORT=8443
 WEBUI_DIR="/usr/local/lib/portal-webui"
 WEBUI_SERVICE="portal-webui.service"
+USB_RECOVERY_SERVICE="portal-usb-recovery.service"
+USB_DISCONNECT_SERVICE="portal-usb-disconnect.service"
+SHUTDOWN_RESET_SERVICE="portal-shutdown-reset.service"
+USB_DISPATCHER="/etc/NetworkManager/dispatcher.d/90-portal-usb-recovery"
+USB_UDEV_RULE="/etc/udev/rules.d/90-portal-usb-recovery.rules"
 WIFI_PROFILE="Wi-Fi connection 1"
 HOTSPOT_PROFILE="hotspot"
 LTE_PROFILE="lte"
@@ -244,6 +247,165 @@ apply_firewall() {
     say "Firewall active for mode '$mode'. Client forwarding is fail-closed."
 }
 
+# Keep the original USB gadget Ethernet management path independent of gateway mode.
+usb_recover() {
+    need_root
+    if ! systemctl is-active --quiet NetworkManager.service; then
+        warn "NetworkManager is not active yet; USB recovery will be retried when usb0 appears."
+        return 0
+    fi
+    if ! profile_exists "$USB_PROFILE"; then
+        warn "The original NetworkManager profile '$USB_PROFILE' is missing; cannot restore USB management automatically."
+        return 0
+    fi
+    if ! ip link show usb0 >/dev/null 2>&1; then
+        say "USB gadget interface usb0 is not present yet; waiting for its udev/NetworkManager event."
+        return 0
+    fi
+
+    # The USB profile is the management lifeline. It must always autoconnect,
+    # regardless of the selected Tor gateway mode. Preserve all other profile
+    # settings (including the existing shared/DHCP configuration).
+    nmcli connection modify "$USB_PROFILE" \
+        connection.interface-name usb0 \
+        connection.autoconnect yes \
+        connection.autoconnect-priority 100 || {
+            warn "Could not enable autoconnect for NetworkManager profile '$USB_PROFILE'."
+            return 0
+        }
+
+    if ! nmcli -t -f NAME,DEVICE connection show --active 2>/dev/null \
+        | awk -F: -v n="$USB_PROFILE" '$1==n && $2=="usb0" {found=1} END {exit !found}'; then
+        nmcli --wait 15 connection up "$USB_PROFILE" ifname usb0 || {
+            warn "Could not activate '$USB_PROFILE' on usb0. Check: journalctl -u NetworkManager -n 80"
+            return 0
+        }
+    fi
+
+    # Do not rewrite the profile's IP method/address. Verify the expected
+    # management address and report a useful diagnostic if it is missing.
+    if ! ip -o -4 addr show dev usb0 2>/dev/null | awk '{print $4}' | grep -Fxq '192.168.5.1/24'; then
+        warn "usb0 is active but 192.168.5.1/24 is not assigned. Inspect: nmcli connection show '$USB_PROFILE'"
+    else
+        say "USB management is ready on 192.168.5.1/24 (SSH remains available in every gateway mode)."
+    fi
+}
+
+boot_recover() {
+    need_root
+    mkdir -p "$APP_DIR"
+    # A reboot always returns to the safe USB-management-only state. The
+    # operator can explicitly reselect a gateway mode after reconnecting.
+    printf 'off\n' > "$STATE_FILE"
+    apply_firewall off
+    sync_gateway_services off
+    set_mode_profiles off
+    usb_recover
+    say "Boot recovery complete: gateway OFF; USB management restored when usb0 is available."
+}
+
+usb_disconnect_reset() {
+    need_root
+    [[ -d "$APP_DIR" ]] || return 0
+    say "USB gadget disconnected; resetting gateway to the safe USB-management-only state."
+    printf 'off\n' > "$STATE_FILE"
+    apply_firewall off
+    sync_gateway_services off
+    set_mode_profiles off
+    # Keep the USB profile's autoconnect enabled so the next cable connection
+    # can restore 192.168.5.1 without requiring local console access.
+    if profile_exists "$USB_PROFILE"; then
+        nmcli connection modify "$USB_PROFILE" connection.interface-name usb0 connection.autoconnect yes connection.autoconnect-priority 100 || true
+    fi
+}
+
+shutdown_reset() {
+    need_root
+    [[ -d "$APP_DIR" ]] || return 0
+    say "System shutdown/reboot: saving gateway mode OFF and stopping Portal gateway services."
+    printf 'off\n' > "$STATE_FILE"
+    apply_firewall off
+    sync_gateway_services off
+    # Leave the USB profile configured to autoconnect on the next boot.
+    if profile_exists "$USB_PROFILE"; then
+        nmcli connection modify "$USB_PROFILE" connection.interface-name usb0 connection.autoconnect yes connection.autoconnect-priority 100 || true
+    fi
+}
+
+install_usb_recovery() {
+    need_root
+    mkdir -p /etc/udev/rules.d /etc/NetworkManager/dispatcher.d
+
+    cat > "/etc/systemd/system/${USB_RECOVERY_SERVICE}" <<EOF
+[Unit]
+Description=Restore UZ801 USB Ethernet management connection
+Wants=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=${INSTALLER_COPY} boot-recover
+TimeoutStartSec=45
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > "/etc/systemd/system/${USB_DISCONNECT_SERVICE}" <<EOF
+[Unit]
+Description=Reset UZ801 gateway when USB Ethernet disconnects
+Wants=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=${INSTALLER_COPY} usb-disconnect-reset
+TimeoutStartSec=45
+EOF
+
+    cat > "/etc/systemd/system/${SHUTDOWN_RESET_SERVICE}" <<EOF
+[Unit]
+Description=Reset UZ801 Portal to USB management mode during shutdown
+DefaultDependencies=no
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=${INSTALLER_COPY} shutdown-reset
+TimeoutStartSec=45
+
+[Install]
+WantedBy=shutdown.target
+EOF
+
+    cat > "$USB_DISPATCHER" <<'EOF'
+#!/bin/sh
+# NetworkManager dispatcher hook: USB gadget down resets gateway mode;
+# USB gadget up reasserts the management connection.
+[ "${1:-}" = "usb0" ] || exit 0
+case "${2:-}" in
+    up)
+        /usr/bin/systemctl start --no-block portal-usb-recovery.service >/dev/null 2>&1 || true
+        ;;
+    down)
+        /usr/bin/systemctl start --no-block portal-usb-disconnect.service >/dev/null 2>&1 || true
+        ;;
+esac
+exit 0
+EOF
+    chmod 0755 "$USB_DISPATCHER"
+
+    cat > "$USB_UDEV_RULE" <<'EOF'
+# Retry USB management recovery whenever the USB Ethernet gadget interface appears.
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="usb0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="portal-usb-recovery.service"
+EOF
+
+    systemctl daemon-reload
+    systemctl enable "$USB_RECOVERY_SERVICE" "$SHUTDOWN_RESET_SERVICE"
+    udevadm control --reload-rules || true
+    say "USB recovery installed: boot, USB reconnect, and shutdown all reset safely to USB management."
+}
+
 set_mode_profiles() {
     local mode="$1"
     case "$mode" in
@@ -307,6 +469,7 @@ switch_mode() {
     apply_firewall "$mode"
     sync_gateway_services "$mode"
     set_mode_profiles "$mode"
+    usb_recover
     say "Selected mode: $mode"
     status_report
 }
@@ -833,6 +996,8 @@ EOF
     systemctl enable portal-firewall.service
     systemctl restart portal-firewall.service
     sync_gateway_services off
+    install_usb_recovery
+    usb_recover
     install_webui
 
     say "Installation/configuration completed. The gateway is currently OFF (fail-closed)."
@@ -843,11 +1008,12 @@ EOF
 
 boot_firewall() {
     need_root
-    local mode=off
-    [[ -f "$STATE_FILE" ]] && mode="$(cat "$STATE_FILE")"
-    case "$mode" in usb-wifi|usb-lte|wifi-lte|off) ;; *) mode=off ;; esac
-    apply_firewall "$mode"
-    sync_gateway_services "$mode"
+    # Firewall is installed before NetworkManager starts. Never restore an
+    # Internet-sharing mode automatically during boot; boot-recover runs after
+    # NetworkManager and restores the USB management path in mode OFF.
+    printf 'off\n' > "$STATE_FILE"
+    apply_firewall off
+    sync_gateway_services off
 }
 
 status_report() {
@@ -1033,13 +1199,16 @@ uninstall_portal() {
     "$NFT" delete table inet uz801_tor 2>/dev/null || true
 
     # Stop/disable current and legacy services before removing their units.
-    for service in portal-webui.service portal-firewall.service uz801-gateway-webui.service uz801-gateway-firewall.service tor@default.service tor.service pihole-FTL.service; do
+    for service in portal-webui.service portal-firewall.service portal-usb-recovery.service portal-usb-disconnect.service portal-shutdown-reset.service uz801-gateway-webui.service uz801-gateway-firewall.service tor@default.service tor.service pihole-FTL.service; do
         systemctl disable --now "$service" >/dev/null 2>&1 || true
     done
     rm -f /etc/systemd/system/portal-webui.service /etc/systemd/system/portal-firewall.service \
+          /etc/systemd/system/portal-usb-recovery.service /etc/systemd/system/portal-usb-disconnect.service \
+          /etc/systemd/system/portal-shutdown-reset.service \
           /etc/systemd/system/uz801-gateway-webui.service /etc/systemd/system/uz801-gateway-firewall.service
     rm -f /etc/systemd/system/NetworkManager.service.d/portal-firewall.conf \
-          /etc/systemd/system/NetworkManager.service.d/uz801-firewall.conf
+          /etc/systemd/system/NetworkManager.service.d/uz801-firewall.conf \
+          "$USB_DISPATCHER" "$USB_UDEV_RULE"
     rm -f /etc/systemd/system/pihole-FTL.service.d/00-portal-bootstrap.conf \
           /etc/systemd/system/pihole-FTL.service.d/00-uz801-bootstrap.conf
     rmdir /etc/systemd/system/pihole-FTL.service.d 2>/dev/null || true
@@ -1104,6 +1273,15 @@ uninstall_portal() {
     say "Portal uninstall completed. NetworkManager, connection profiles, modem drivers, and shared packages were preserved."
 }
 
+usb_recovery_install_cmd() {
+    need_root
+    if ! cmp -s "$0" "$INSTALLER_COPY" 2>/dev/null; then
+        install -m 0755 "$0" "$INSTALLER_COPY"
+    fi
+    install_usb_recovery
+    boot_recover
+}
+
 menu() {
     while true; do
         echo
@@ -1123,6 +1301,7 @@ menu() {
         echo "13) Configure LTE/APN credentials"
         echo "14) Configure Wi-Fi hotspot SSID/password"
         echo "15) Uninstall Portal, Pi-hole and Tor"
+        echo "16) Install/repair USB recovery and reset gateway to OFF"
         echo "0) Exit"
         read -r -p "Select: " choice
         case "$choice" in
@@ -1141,6 +1320,7 @@ menu() {
             13) read -r -p "APN [internet]: " apn; read -r -p "Username (blank keeps saved): " user; read -r -s -p "Password (blank keeps saved): " pass; echo; read -r -s -p "SIM PIN (blank keeps saved): " pin; echo; read -r -p "Dial number (blank keeps saved): " number; set_lte_config "${apn:-internet}" "${user:--}" "${pass:--}" "${pin:--}" "${number:--}" ;;
             14) read -r -p "Hotspot SSID: " ssid; read -r -s -p "Hotspot password (blank keeps saved): " pass; echo; set_hotspot_config "$ssid" "${pass:--}" ;;
             15) uninstall_portal ;;
+            16) usb_recovery_install_cmd ;;
             0) exit 0 ;;
             *) warn "Invalid selection." ;;
         esac
@@ -1162,6 +1342,11 @@ main() {
         uninstall) uninstall_portal "${2:-}" ;;
         restore-autoconnect) restore_autoconnect ;;
         boot-firewall) boot_firewall ;;
+        boot-recover) boot_recover ;;
+        usb-recover) usb_recover ;;
+        usb-disconnect-reset) usb_disconnect_reset ;;
+        shutdown-reset) shutdown_reset ;;
+        usb-recovery-install) usb_recovery_install_cmd ;;
         webui-password) webui_password ;;
         menu) menu ;;
         *)
