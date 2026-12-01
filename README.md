@@ -34,7 +34,7 @@ WEB UI
   - Username: admin
   - Password: generated during install and printed once.
   - To regenerate:
-    - sudo portal webui-password
+    - `sudo portal webui-password`
 
 The certificate is self-signed, so the browser will warn until you trust it.
 The firewall permits the Portal HTTPS port only when packets enter usb0 or
@@ -42,17 +42,56 @@ wlan0. This is an interface restriction, not a replacement for authentication.
 
 GATEWAY MODES
 -------------
-USB clients -> Wi-Fi uplink -> Tor:  `sudo portal mode usb-wifi`
+USB clients -> Wi-Fi uplink -> Tor:	`sudo portal mode usb-wifi`
+
+USB clients -> LTE uplink -> Tor:	`sudo portal mode usb-lte`
+
+Wi-Fi AP clients -> LTE -> Tor:		`sudo portal mode wifi-lte`
+
+Stop gateway services; keep forwarding blocked:	`sudo portal mode off`
 
 
-USB clients -> LTE uplink -> Tor:    `sudo portal mode usb-lte`
+USB MANAGEMENT RECOVERY (IMPORTANT)
+-----------------------------------
+The Portal now treats the original NetworkManager profile 'usb' and interface
+usb0 as the permanent management connection. It enables autoconnect for that
+profile and does not change its existing IPv4/shared/DHCP settings. The expected
+OpenStick address remains 192.168.5.1/24.
+
+On every reboot, the gateway automatically returns to OFF (fail-closed),
+turns off Wi-Fi/LTE uplink and hotspot profiles, and restores USB management
+when usb0 appears. A USB disconnect reported by NetworkManager also resets the
+gateway to OFF; reconnecting the cable triggers USB recovery. During shutdown
+or poweroff, the selected gateway mode is saved as OFF and Tor/Pi-hole are
+stopped. This prevents a prior gateway mode from interfering with the next
+USB management session. After reconnecting over USB, explicitly select a mode
+again if Internet sharing is wanted:
+
+  `ssh <user>@192.168.5.1`
+  
+  `sudo portal mode usb-wifi`
+  
+
+To apply this recovery feature to an existing Portal installation without
+reinstalling Pi-hole or Tor, copy the updated script to the device and run:
+
+  `sudo install -m 0755 ./portal /usr/local/sbin/portal`
+  
+  `sudo portal usb-recovery-install`
 
 
-Wi-Fi AP clients -> LTE -> Tor:      `sudo portal mode wifi-lte`
+That command installs/enables the USB recovery services and immediately
+returns the gateway to OFF while bringing up USB management. If the USB
+interface is already present but recovery did not run, execute:
+
+  `sudo portal boot-recover`
+  
+  `sudo portal status`
 
 
-Stop gateway services; keep forwarding blocked:  `sudo portal mode off`
-
+The Portal does not replace NetworkManager or alter the USB profile's existing
+IPv4 addressing method. It only pins the profile to usb0 and enables
+connection.autoconnect so the management link can return automatically.
 
 NETWORK CONFIGURATION
 ---------------------
@@ -71,17 +110,28 @@ mode after inserting a SIM and confirming carrier service.
 
 COMMANDS
 --------
-  sudo portal install           Full gateway + web UI install/repair
-  sudo portal webui-install     Alias for the full install/repair
-  sudo portal status            Status and diagnostics
-  sudo portal test              Tor SOCKS + Pi-hole DNS test
-  sudo portal wifi-config SSID wpa-psk PASSWORD
-  sudo portal wifi-config SSID open -
-  sudo portal lte-config APN [USERNAME|-] [PASSWORD|-] [SIM_PIN|-] [DIAL|-]
-  sudo portal hotspot-config SSID PASSWORD
-  sudo portal restore-autoconnect
-  sudo portal webui-password
-  sudo portal uninstall         Interactive full uninstall
+  `sudo portal install`           Full gateway + web UI install/repair
+  
+  `sudo portal webui-install`     Alias for the full install/repair
+  
+  `sudo portal status`            Status and diagnostics
+  
+  `sudo portal test`              Tor SOCKS + Pi-hole DNS test
+  
+  `sudo portal wifi-config SSID wpa-psk PASSWORD`
+  
+  `sudo portal wifi-config SSID open -`
+  
+  `sudo portal lte-config APN [USERNAME|-] [PASSWORD|-] [SIM_PIN|-] [DIAL|-]`
+  
+  `sudo portal hotspot-config SSID PASSWORD`
+  
+  `sudo portal restore-autoconnect`
+  
+  `sudo portal webui-password`
+  
+  `sudo portal uninstall`         Interactive full uninstall
+
 
 UNINSTALL
 ---------
@@ -121,6 +171,9 @@ This package is syntax-checked locally (Bash parser and embedded Python).
 It has not been executed on the UZ801 hardware. Run install while connected
 through USB Ethernet, then check:
 
-  sudo systemctl status portal-webui.service
-  sudo portal status
-  sudo portal test
+  `sudo systemctl status portal-webui.service`
+  
+  `sudo portal status`
+  
+  `sudo portal test`
+
