@@ -129,6 +129,8 @@ COMMANDS
   `sudo portal restore-autoconnect`
   
   `sudo portal webui-password`
+
+  `sudo portal poweroff`
   
   `sudo portal uninstall`         Interactive full uninstall
 
