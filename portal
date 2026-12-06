@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # UZ801 Pi-hole + Tor gateway manager
 # Debian 13 / NetworkManager / nftables
 # Modes: usb-wifi, usb-lte, wifi-lte, off
@@ -23,6 +23,9 @@ WEBUI_SERVICE="portal-webui.service"
 USB_RECOVERY_SERVICE="portal-usb-recovery.service"
 USB_DISCONNECT_SERVICE="portal-usb-disconnect.service"
 SHUTDOWN_RESET_SERVICE="portal-shutdown-reset.service"
+# Runtime guard prevents pre-existing USB recovery hooks from changing uplinks
+# while apt or the Portal installer is running.
+INSTALL_GUARD="/run/portal-install-in-progress"
 USB_DISPATCHER="/etc/NetworkManager/dispatcher.d/90-portal-usb-recovery"
 USB_UDEV_RULE="/etc/udev/rules.d/90-portal-usb-recovery.rules"
 WIFI_PROFILE="Wi-Fi connection 1"
@@ -293,6 +296,12 @@ usb_recover() {
 
 boot_recover() {
     need_root
+    # A queued NetworkManager 'up' event can run boot recovery during install.
+    # Do not reset gateway profiles while apt is using Wi-Fi or mobile data.
+    if [[ -e "$INSTALL_GUARD" ]]; then
+        say "Deferring USB boot recovery while Portal installation is in progress."
+        return 0
+    fi
     mkdir -p "$APP_DIR"
     # A reboot always returns to the safe USB-management-only state. The
     # operator can explicitly reselect a gateway mode after reconnecting.
@@ -306,6 +315,13 @@ boot_recover() {
 
 usb_disconnect_reset() {
     need_root
+    # NetworkManager can report a transient usb0 down event during package
+    # installation/reconfiguration. Never tear down an active Wi-Fi/LTE uplink
+    # while the installer is running. The dispatcher also checks this guard.
+    if [[ -e "$INSTALL_GUARD" ]]; then
+        say "Ignoring USB disconnect recovery while Portal installation is in progress."
+        return 0
+    fi
     [[ -d "$APP_DIR" ]] || return 0
     say "USB gadget disconnected; resetting gateway to the safe USB-management-only state."
     printf 'off\n' > "$STATE_FILE"
@@ -330,14 +346,6 @@ shutdown_reset() {
     if profile_exists "$USB_PROFILE"; then
         nmcli connection modify "$USB_PROFILE" connection.interface-name usb0 connection.autoconnect yes connection.autoconnect-priority 100 || true
     fi
-}
-
-poweroff_device() {
-    need_root
-    say "Preparing OpenStick for shutdown..."
-    shutdown_reset
-    say "Powering off OpenStick."
-    /usr/bin/systemctl poweroff
 }
 
 install_usb_recovery() {
@@ -391,6 +399,9 @@ EOF
 # NetworkManager dispatcher hook: USB gadget down resets gateway mode;
 # USB gadget up reasserts the management connection.
 [ "${1:-}" = "usb0" ] || exit 0
+# Ignore BOTH up and down events during apt/install. The up handler normally
+# invokes boot-recover, which would disable active Wi-Fi and LTE profiles.
+[ -e /run/portal-install-in-progress ] && exit 0
 case "${2:-}" in
     up)
         /usr/bin/systemctl start --no-block portal-usb-recovery.service >/dev/null 2>&1 || true
@@ -570,11 +581,6 @@ button{border:0;border-radius:10px;background:#2563eb;color:white;padding:10px 1
 <article class="mode" id="card-wifi-lte"><div class="route">MODE 3 · WI-FI CLIENTS</div><h3>Wi-Fi hotspot → LTE → Tor</h3><p>The UZ801 creates the configured Wi-Fi hotspot. Connected devices use LTE as the uplink, with DNS filtering and Tor routing. USB Ethernet remains available for administration.</p><button onclick="mode('wifi-lte')">Activate Mode 3</button><div class="explain">The Wi-Fi radio operates as an access point in this mode, not as a Wi-Fi uplink.</div></article>
 </section>
 <div class="panel" style="margin-top:12px"><h3 style="margin:0 0 7px">Gateway OFF</h3><p class="sub">Stops Pi-hole and Tor, disables the hotspot and uplink profiles, and removes DNS/TCP interception. The firewall remains fail-closed: client forwarding stays blocked, so clients cannot bypass Tor by going directly to the internet.</p><button class="danger" onclick="mode('off')">Turn gateway OFF</button></div>
-<div class="panel" style="margin-top:12px">
-<h3 style="margin:0 0 7px;color:var(--bad)">Shutdown OpenStick</h3>
-<p class="sub">Safely resets the gateway to OFF, stops Tor and Pi-hole, and powers down the OpenStick. USB networking will be available again when the device is powered back on.</p>
-<button class="danger" onclick="poweroffDevice()">Shutdown OpenStick</button>
-</div>
 <h2>Tools and configuration</h2><div class="grid">
 <section class="panel"><h3 style="margin:0">Tor and DNS test</h3><p class="sub">Tests Tor's SOCKS connection and asks Pi-hole to resolve a test domain. A successful result confirms the local Tor/Pi-hole services can reach their test endpoints; it does not test a connected client device.</p><button onclick="action('test')">Run connectivity test</button></section>
 <section class="panel"><h3 style="margin:0">Wi-Fi uplink settings</h3><p class="sub">Choose a detected network or enter an SSID manually. These settings update the saved NetworkManager profile; they do not switch modes immediately. WPA2 passwords are stored by NetworkManager and are never shown back in the portal.</p><div class="field"><button class="secondary" onclick="scanWifi()">Scan networks</button><select id="wifiScan" onchange="if(this.value)document.getElementById('ssid').value=this.value"><option value="">Select a scanned SSID (optional)</option></select></div><div class="field"><input id="ssid" maxlength="32" placeholder="Wi-Fi network name (SSID)" aria-label="Wi-Fi SSID"></div><div class="field"><select id="wifiSecurity"><option value="wpa-psk">WPA/WPA2 Personal</option><option value="open">Open network (no password)</option></select><input id="wifiPassword" type="password" autocomplete="new-password" placeholder="Wi-Fi password (blank keeps saved password)" aria-label="Wi-Fi password"></div><button onclick="saveWifi()">Save Wi-Fi settings</button><div class="explain">Use an 8–63 character WPA/WPA2 password. An open network has no password. Mode 1 uses this saved Wi-Fi connection as its uplink.</div></section>
@@ -598,15 +604,6 @@ async function scanWifi(){try{const j=await request('/api/wifi-scan');const sel=
 async function saveWifi(){const ssid=document.getElementById('ssid').value.trim();const security=document.getElementById('wifiSecurity').value;const password=document.getElementById('wifiPassword').value;if(!ssid||ssid.length>32){alert('Enter a Wi-Fi SSID containing 1–32 characters.');return}if(security==='wpa-psk'&&password&&!(password.length>=8&&password.length<=63)&&!(/^[0-9a-fA-F]{64}$/.test(password))){alert('WPA/WPA2 password must be 8–63 characters or 64 hexadecimal characters.');return}await runAction({action:'wifi-config',ssid,security,password:password||'-'});document.getElementById('wifiPassword').value=''}
 async function saveHotspot(){const ssid=document.getElementById('hotspotSsid').value.trim();const password=document.getElementById('hotspotPass').value;if(!ssid||ssid.length>32){alert('Enter a hotspot SSID containing 1–32 characters.');return}if(password&&!(password.length>=8&&password.length<=63)&&!(/^[0-9a-fA-F]{64}$/.test(password))){alert('Hotspot password must be 8–63 characters or 64 hexadecimal characters.');return}await runAction({action:'hotspot-config',ssid,password:password||'-'});document.getElementById('hotspotPass').value=''}
 async function saveLte(){const apn=document.getElementById('apn').value.trim();if(!/^[A-Za-z0-9._-]{1,64}$/.test(apn)){alert('Enter an APN using letters, numbers, dot, underscore or hyphen.');return}await runAction({action:'lte-config',apn,username:document.getElementById('lteUser').value,password:document.getElementById('ltePass').value||'-',pin:document.getElementById('ltePin').value||'-',number:document.getElementById('lteNumber').value||'-'});document.getElementById('ltePass').value='';document.getElementById('ltePin').value=''}
-async function poweroffDevice(){
-    if(!confirm('Are you sure you want to shut down the OpenStick? The web interface and network connections will become unavailable until it is powered on again.'))return;
-    try{
-        const j=await post({action:'poweroff'});
-        alert(j.message||'Shutdown scheduled. You can disconnect the OpenStick after it powers off.');
-    }catch(e){
-        alert('Could not schedule shutdown: '+e.message);
-    }
-}
 async function uninstallPortal(){const phrase=prompt('This removes Portal, Pi-hole, Tor and Portal-managed firewall configuration. NetworkManager profiles and modem drivers are preserved. Type REMOVE PORTAL to continue:');if(phrase!=='REMOVE PORTAL')return;try{const j=await post({action:'uninstall',confirmation:phrase});alert(j.message||'Uninstall has been queued. The web interface will shut down shortly.')}catch(e){alert('Could not queue uninstall: '+e.message)}}
 async function action(a){if(a==='restore-autoconnect'&&!confirm('Restore the NetworkManager autoconnect values saved during installation?'))return;await runAction({action:a})}
 async function runAction(data){if(busy)return;busy=true;document.querySelectorAll('button').forEach(b=>b.disabled=true);document.getElementById('updated').textContent='Working…';try{const j=await post(data);detail(j.output||'Completed.');alert(j.message||'Operation completed.');await refresh()}catch(e){detail(String(e));alert('Operation failed: '+e.message)}finally{busy=false;document.querySelectorAll('button').forEach(b=>b.disabled=false)}}
@@ -809,22 +806,6 @@ class Handler(BaseHTTPRequestHandler):
                     args.append(value if value else "-")
                 rc, output = run_cli(args, timeout=45)
                 message = "LTE/APN settings saved. Activate an LTE mode to reconnect." if rc == 0 else "LTE settings could not be saved."
-            elif action == "poweroff":
-                p = subprocess.run(
-                    ["/usr/bin/systemd-run", "--unit=portal-poweroff",
-                     "--collect", "--on-active=5s",
-                     "/usr/bin/systemctl", "poweroff"],
-                    text=True,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    timeout=15
-                )
-                rc, output = p.returncode, p.stdout
-                message = (
-                    "OpenStick shutdown scheduled. "
-                    "The gateway will reset and the device will power off shortly."
-                    if rc == 0 else "Could not schedule shutdown."
-                )
             elif action == "uninstall":
                 if data.get("confirmation") != "REMOVE PORTAL":
                     raise ValueError("Uninstall confirmation did not match.")
@@ -901,7 +882,50 @@ EOF
     say "The firewall permits TCP ${WEBUI_PORT} only when traffic enters usb0 or wlan0."
 }
 
+preserve_active_uplink_autoconnect() {
+    # Keep the exact connection profile carrying Internet access for apt.
+    # Do not activate/deactivate either uplink, and leave inactive profiles alone.
+    local profile mode dev
+    if ip link show wlan0 >/dev/null 2>&1; then
+        profile="$(nmcli -g GENERAL.CONNECTION device show wlan0 2>/dev/null | head -n1 || true)"
+        if [[ -n "$profile" && "$profile" != "--" ]] && profile_exists "$profile"; then
+            mode="$(nmcli -g 802-11-wireless.mode connection show "$profile" 2>/dev/null || true)"
+            if [[ "$mode" == "infrastructure" ]]; then
+                nmcli connection modify "$profile" connection.autoconnect yes || \
+                    warn "Could not preserve autoconnect for active Wi-Fi profile '$profile'."
+                say "Preserving active Wi-Fi uplink profile '$profile' during installation."
+            fi
+        fi
+    fi
+
+    while IFS= read -r dev; do
+        [[ -n "$dev" ]] || continue
+        profile="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null | head -n1 || true)"
+        if [[ -n "$profile" && "$profile" != "--" ]] && profile_exists "$profile"; then
+            nmcli connection modify "$profile" connection.autoconnect yes || \
+                warn "Could not preserve autoconnect for active LTE profile '$profile'."
+            say "Preserving active mobile-data uplink profile '$profile' on '$dev' during installation."
+        fi
+    done < <(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: '$1 ~ /^wwan/ && index($2,"connected")==1 {print $1}')
+}
+
+# The wrapper clears the runtime guard on normal completion and script exit.
 install_gateway() {
+    need_root
+    mkdir -p /run
+    touch "$INSTALL_GUARD"
+    trap 'rm -f "$INSTALL_GUARD"' EXIT
+    # Cancel any queued disconnect-reset job after the guard is visible.
+    # Any newly dispatched job will see the guard and exit without touching uplinks.
+    systemctl stop "$USB_DISCONNECT_SERVICE" >/dev/null 2>&1 || true
+    install_gateway_run
+    local rc=$?
+    rm -f "$INSTALL_GUARD"
+    trap - EXIT
+    return "$rc"
+}
+
+install_gateway_run() {
     need_root
     mkdir -p "$APP_DIR" "$BACKUP_DIR"
     # Migrate settings/backups from the previous uz801-gateway release.
@@ -940,6 +964,9 @@ install_gateway() {
     backup_file /etc/systemd/system/pihole-FTL.service.d/00-portal-bootstrap.conf
     backup_file /etc/systemd/system/NetworkManager.service.d/portal-firewall.conf
     save_original_autoconnect
+    # A previous USB-disconnect recovery event may have disabled the uplink.
+    # Re-enable autoconnect only for the currently active Wi-Fi STA/LTE link.
+    preserve_active_uplink_autoconnect
 
     # Fix the existing sudo hostname warning without replacing other hosts entries.
     host="$(hostname)"
@@ -1034,9 +1061,12 @@ EOF
     systemctl enable portal-firewall.service
     systemctl restart portal-firewall.service
     sync_gateway_services off
+
+    # Finish ALL Web UI apt operations before installing/enabling USB recovery.
+    # Existing recovery hooks are held harmless by INSTALL_GUARD throughout.
+    install_webui
     install_usb_recovery
     usb_recover
-    install_webui
 
     say "Installation/configuration completed. The gateway is currently OFF (fail-closed)."
     say "Set the Pi-hole web password with: pihole setpassword"
@@ -1340,7 +1370,6 @@ menu() {
         echo "14) Configure Wi-Fi hotspot SSID/password"
         echo "15) Uninstall Portal, Pi-hole and Tor"
         echo "16) Install/repair USB recovery and reset gateway to OFF"
-        echo "17) Shutdown OpenStick"
         echo "0) Exit"
         read -r -p "Select: " choice
         case "$choice" in
@@ -1360,7 +1389,6 @@ menu() {
             14) read -r -p "Hotspot SSID: " ssid; read -r -s -p "Hotspot password (blank keeps saved): " pass; echo; set_hotspot_config "$ssid" "${pass:--}" ;;
             15) uninstall_portal ;;
             16) usb_recovery_install_cmd ;;
-            17) poweroff_device ;;
             0) exit 0 ;;
             *) warn "Invalid selection." ;;
         esac
@@ -1386,12 +1414,11 @@ main() {
         usb-recover) usb_recover ;;
         usb-disconnect-reset) usb_disconnect_reset ;;
         shutdown-reset) shutdown_reset ;;
-        poweroff) poweroff_device ;;
         usb-recovery-install) usb_recovery_install_cmd ;;
         webui-password) webui_password ;;
         menu) menu ;;
         *)
-            echo "Usage: $0 {install|mode <usb-wifi|usb-lte|wifi-lte|off>|status|test|apn <name>|wifi-config <ssid> <wpa-psk|open> <password|->|lte-config <apn> [username|-] [password|-] [pin|-] [number|-]|hotspot-config <ssid> <password|->|restore-autoconnect|webui-install|webui-password|poweroff|uninstall|menu}"
+            echo "Usage: $0 {install|mode <usb-wifi|usb-lte|wifi-lte|off>|status|test|apn <name>|wifi-config <ssid> <wpa-psk|open> <password|->|lte-config <apn> [username|-] [password|-] [pin|-] [number|-]|hotspot-config <ssid> <password|->|restore-autoconnect|webui-install|webui-password|uninstall|menu}"
             exit 2
             ;;
     esac
