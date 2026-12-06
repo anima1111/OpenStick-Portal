@@ -509,7 +509,7 @@ install_webui() {
     if ! cmp -s "$0" "$INSTALLER_COPY" 2>/dev/null; then install -m 0755 "$0" "$INSTALLER_COPY"; fi
     mkdir -p "$APP_DIR" "$WEBUI_DIR"
     apt-get update
-    apt-get install -y python3 openssl iproute2 tmux git
+    apt-get install -y python3 openssl iproute2 tmux git net-tools
 
     if [[ ! -s "$APP_DIR/webui.password" ]]; then
         webui_password
