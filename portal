@@ -510,7 +510,7 @@ install_webui() {
     mkdir -p "$APP_DIR" "$WEBUI_DIR"
     apt-get update
     apt-get install -y python3 openssl iproute2 tmux git net-tools
-
+    setcap cap_net_raw+p /usr/bin/ping
     if [[ ! -s "$APP_DIR/webui.password" ]]; then
         webui_password
     else
